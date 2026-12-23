@@ -8,9 +8,11 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "record": "tsx scripts/record-fixtures.ts"
   },
   "devDependencies": {
-    "@types/node": "^24.19.5"
+    "@types/node": "^24.19.5",
+    "tsx": "^4.23.16"
   }
 }
