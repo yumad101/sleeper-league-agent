@@ -17,4 +17,14 @@ describe("recorded nba-2026 fixtures", () => {
     await getTrending(src, "nba", "add");
     await getTrending(src, "nba", "drop");
   });
+
+  it("contain no long digit run except issued fake ids, and no chat/nickname fields", async () => {
+    const { readdir, readFile } = await import("node:fs/promises");
+    const dir = new URL("../../../fixtures/nba-2026/", import.meta.url).pathname;
+    for (const f of await readdir(dir)) {
+      const text = await readFile(dir + f, "utf8");
+      for (const run of text.match(/(?<![\d.])\d{15,}/g) ?? []) expect(run).toMatch(/^9\d{17}$/);
+      expect(text).not.toMatch(/last_message_text_map":\{|last_author_display_name":"|p_nick_/);
+    }
+  });
 });

@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 
 export const FAKE_LEAGUE_ID = "900000000000000001";
 const LONG_ID = /^\d{15,}$/;
-const UNMAPPED_LONG_ID = /\b[1-8]\d{14,}\b/;
+// A run of 15+ digits (not the fractional part of a decimal).
+const LONG_DIGIT_RUN = /(?<![\d.])\d{15,}/g;
 
 const TEAM_NAMES = [
   "Team Comet", "Team Nebula", "Team Quasar", "Team Aurora", "Team Zenith", "Team Vortex",
@@ -76,6 +77,11 @@ export class AliasMap {
     return v;
   }
 
+  /** Every fake id this map has handed out, plus the fixed fake league id. */
+  isIssued(fake: string): boolean {
+    return fake === FAKE_LEAGUE_ID || this.usedIds.has(fake);
+  }
+
   knownReal(): string[] {
     return [...this.seen];
   }
@@ -83,8 +89,36 @@ export class AliasMap {
 
 const USER_ID_KEYS = new Set(["user_id", "owner_id", "creator"]);
 
+const METADATA_ALLOW: Record<string, Set<string>> = {
+  user: new Set(["allow_pn", "mention_pn", "archived", "team_name", "avatar"]),
+  roster: new Set(["record", "streak"]),
+  league: new Set(["auto_continue", "keeper_deadline", "latest_league_winner_roster_id"]),
+  // Transaction metadata.notes is always nulled (free text); nothing else is allowed.
+  tx: new Set(),
+};
+
+type Kind = "user" | "roster" | "league" | "tx" | "other";
+
+function kindOf(path: string): Kind {
+  if (/^league\/[^/]+\/users$/.test(path)) return "user";
+  if (/^league\/[^/]+\/rosters$/.test(path)) return "roster";
+  if (/^league\/[^/]+$/.test(path)) return "league";
+  if (/^league\/[^/]+\/transactions\/\d+$/.test(path)) return "tx";
+  return "other";
+}
+
+function hasString(node: unknown): boolean {
+  if (typeof node === "string") return node.length > 0;
+  if (Array.isArray(node)) return node.some(hasString);
+  if (node && typeof node === "object") return Object.values(node).some(hasString);
+  return false;
+}
+
+const lowerKey = (k: string) => k.toLowerCase();
+
 function aliasValue(key: string, value: string, inMetadata: boolean, path: string, map: AliasMap): string | null {
-  if (key === "avatar") {
+  const k = lowerKey(key);
+  if (k.startsWith("last_author_") || k.startsWith("last_message_") || k.endsWith("avatar")) {
     map.note(value);
     return null;
   }
@@ -93,11 +127,35 @@ function aliasValue(key: string, value: string, inMetadata: boolean, path: strin
     return FAKE_LEAGUE_ID;
   }
   if (USER_ID_KEYS.has(key)) return map.userId(value);
-  if (key === "display_name" || key === "username") return map.userName(value);
-  if (inMetadata && key.toLowerCase().includes("name")) return map.teamName(value);
+  if (k.endsWith("display_name") || k.endsWith("username")) return map.userName(value);
+  if (inMetadata && k.includes("name")) return map.teamName(value);
   if (key === "name" && /^league\/[^/]+$/.test(path)) return map.leagueName(value);
   if (LONG_ID.test(value)) return map.userId(value);
   return value;
+}
+
+function walkMetadata(kind: Exclude<Kind, "other">, node: Record<string, unknown>, path: string, map: AliasMap): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (lowerKey(k).endsWith("avatar")) {
+      if (typeof v === "string") map.note(v);
+      out[k] = null;
+    } else if (kind === "tx" && k === "notes") {
+      out[k] = null;
+    } else if (METADATA_ALLOW[kind]!.has(k)) {
+      out[k] = typeof v === "string" && k === "team_name" ? map.teamName(v) : walk(v, path, map, k, false);
+    } else if (hasString(v)) {
+      throw new Error(`unexpected ${kind} metadata key "${k}" holds text; refusing to record (add it to the allowlist only if it is safe)`);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function nullKey(k: string): boolean {
+  const l = lowerKey(k);
+  return l.startsWith("last_author_") || l.startsWith("last_message_") || l.endsWith("avatar");
 }
 
 function walk(node: unknown, path: string, map: AliasMap, key: string, inMetadata: boolean): unknown {
@@ -110,11 +168,16 @@ function walk(node: unknown, path: string, map: AliasMap, key: string, inMetadat
     });
   }
   if (node && typeof node === "object") {
+    const kind = kindOf(path);
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(node)) {
       const newKey = LONG_ID.test(k) ? map.userId(k) : k;
-      if (k === "avatar" && v !== null && typeof v !== "string") out[newKey] = null;
-      else out[newKey] = walk(v, path, map, k, key === "metadata");
+      if (nullKey(k) && typeof v !== "string") {
+        // Objects/numbers under last_author_*/last_message_* (chat text maps, timestamps) and non-string avatars.
+        out[newKey] = null;
+      } else if (k === "metadata" && kind !== "other" && v && typeof v === "object" && !Array.isArray(v)) {
+        out[newKey] = walkMetadata(kind, v as Record<string, unknown>, path, map);
+      } else out[newKey] = walk(v, path, map, k, key === "metadata");
     }
     return out;
   }
@@ -126,14 +189,26 @@ export function anonymize(path: string, body: unknown, map: AliasMap): unknown {
   return walk(body, path, map, "", false);
 }
 
+function variants(s: string): string[] {
+  const out = new Set<string>();
+  for (const f of [s, JSON.stringify(s).slice(1, -1)]) {
+    out.add(f.normalize("NFC").toLowerCase());
+    out.add(f.normalize("NFD").toLowerCase());
+  }
+  return [...out];
+}
+
 export function assertClean(text: string, map: AliasMap): void {
-  const lower = text.toLowerCase();
+  const hay = variants(text);
   for (const real of map.knownReal()) {
-    if (real && lower.includes(real.toLowerCase())) {
-      throw new Error("anonymizer leak: a known real identifier remains in the output");
+    if (!real) continue;
+    for (const needle of variants(real)) {
+      if (hay.some((h) => h.includes(needle))) {
+        throw new Error("anonymizer leak: a known real identifier remains in the output");
+      }
     }
   }
-  if (UNMAPPED_LONG_ID.test(text)) {
-    throw new Error("anonymizer leak: an unmapped long id remains in the output");
+  for (const run of text.match(LONG_DIGIT_RUN) ?? []) {
+    if (!map.isIssued(run)) throw new Error("anonymizer leak: a long id that is not an issued fake remains in the output");
   }
 }
