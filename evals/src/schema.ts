@@ -18,6 +18,8 @@ export const GoldenCase = z
         tools: z.array(z.string()),
         /** None may be called. */
         forbidden: z.array(z.string()).optional(),
+        /** At least one of these must be called (for cases with several valid tool paths). */
+        anyTools: z.array(z.string()).optional(),
         /** tool -> key args; at least one call of that tool must match them. */
         args: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
       })

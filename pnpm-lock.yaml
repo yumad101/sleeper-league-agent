@@ -194,6 +194,12 @@ importers:
 
   evals:
     dependencies:
+      '@anthropic-ai/sdk':
+        specifier: ^1.25.0
+        version: 1.25.0(zod@4.6.7)
+      agent:
+        specifier: workspace:*
+        version: link:../packages/agent
       sleeper:
         specifier: workspace:*
         version: link:../packages/sleeper

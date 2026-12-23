@@ -1,0 +1,115 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ModelKey } from "agent";
+import type { JudgeResult } from "./graders.js";
+import type { gradeGrounding, gradeTools } from "./graders.js";
+
+export type StoppedReason = "budget" | "credit" | "auth" | null;
+
+export interface CaseResult {
+  id: string;
+  category: string;
+  trial: number;
+  pass: boolean;
+  tools: ReturnType<typeof gradeTools>;
+  grounding: ReturnType<typeof gradeGrounding>;
+  judge: JudgeResult;
+  latencyMs: number;
+  /** Agent cost plus judge cost. */
+  costUsd: number;
+  fallbackRan: boolean;
+}
+
+export interface EvalSummary {
+  passRate: number;
+  byCategory: Record<string, number>;
+  latencyP50Ms: number;
+  latencyP95Ms: number;
+  costPerTaskUsd: number;
+  totalCostUsd: number;
+  fallbackRuns: number;
+  stoppedForBudget: boolean;
+  /** Why the run ended early; "auth" (no or bad credentials) is an addition to budget/credit. */
+  stoppedReason: StoppedReason;
+}
+
+export interface EvalReport {
+  label: string;
+  date: string;
+  model: ModelKey;
+  trials: number;
+  cases: CaseResult[];
+  summary: EvalSummary;
+}
+
+/** Nearest-rank percentile (p in 0..100) of unsorted values; 0 for an empty list. */
+export function percentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = Math.max(1, Math.ceil((p / 100) * sorted.length));
+  return sorted[Math.min(rank, sorted.length) - 1]!;
+}
+
+export function summarize(cases: CaseResult[], stoppedReason: StoppedReason): EvalSummary {
+  const n = cases.length;
+  const total = cases.reduce((s, c) => s + c.costUsd, 0);
+  const cats: Record<string, { pass: number; n: number }> = {};
+  for (const c of cases) {
+    const e = (cats[c.category] ??= { pass: 0, n: 0 });
+    e.n++;
+    if (c.pass) e.pass++;
+  }
+  const lat = cases.map((c) => c.latencyMs);
+  return {
+    passRate: n ? cases.filter((c) => c.pass).length / n : 0,
+    byCategory: Object.fromEntries(Object.entries(cats).map(([k, v]) => [k, v.pass / v.n])),
+    latencyP50Ms: percentile(lat, 50),
+    latencyP95Ms: percentile(lat, 95),
+    costPerTaskUsd: n ? total / n : 0,
+    totalCostUsd: total,
+    fallbackRuns: cases.filter((c) => c.fallbackRan).length,
+    stoppedForBudget: stoppedReason === "budget",
+    stoppedReason,
+  };
+}
+
+const pct = (x: number): string => `${(x * 100).toFixed(1)}%`;
+const usd = (x: number): string => `$${x.toFixed(3)}`;
+const secs = (ms: number): string => `${(ms / 1000).toFixed(1)}s`;
+
+/** latest.md: one row per (label, model), newest first, from every report JSON in the dir. */
+export function renderLatest(resultsDir: string): string {
+  const reports: EvalReport[] = [];
+  for (const f of readdirSync(resultsDir).filter((x) => x.endsWith(".json")).sort()) {
+    try {
+      const r = JSON.parse(readFileSync(join(resultsDir, f), "utf8")) as EvalReport;
+      if (r && Array.isArray(r.cases) && r.summary && r.model && r.label && r.cases.length > 0) reports.push(r);
+    } catch {
+      // not a report file
+    }
+  }
+  const newest = new Map<string, EvalReport>();
+  for (const r of reports) {
+    const key = `${r.label}\u0000${r.model}`;
+    const prev = newest.get(key);
+    if (!prev || r.date >= prev.date) newest.set(key, r);
+  }
+  const rows = [...newest.values()].sort(
+    (a, b) => b.date.localeCompare(a.date) || a.label.localeCompare(b.label) || a.model.localeCompare(b.model),
+  );
+  const lines = [
+    "# Eval results",
+    "",
+    "| Model | Label | Date | Trials | Pass rate | p50 | p95 | $/task | Fallback runs |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+  ];
+  for (const r of rows) {
+    const s = r.summary;
+    const passed = r.cases.filter((c) => c.pass).length;
+    const partial = s.stoppedReason ? ` (partial: ${s.stoppedReason})` : "";
+    lines.push(
+      `| ${r.model} | ${r.label} | ${r.date} | ${r.trials} | ${pct(s.passRate)} (${passed}/${r.cases.length})${partial} | ${secs(s.latencyP50Ms)} | ${secs(s.latencyP95Ms)} | ${usd(s.costPerTaskUsd)} | ${s.fallbackRuns} |`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}

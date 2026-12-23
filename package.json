@@ -4,9 +4,14 @@
   "version": "0.0.0",
   "type": "module",
   "packageManager": "pnpm@12.30.1",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "devDependencies": {
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
+  },
+  "scripts": {
+    "eval": "pnpm --filter evals run eval --"
   }
 }

@@ -12,7 +12,7 @@ const LEAGUE_FILE = "league__900000000000000001.json";
 const USERS_FILE = "league__900000000000000001__users.json";
 const INJECTED = "nba-2026-injected";
 
-/** Non-decline cases with several valid tool paths and no tool common to all of them. */
+/** Non-decline cases with several valid tool paths and no tool common to all of them; each must set expect.anyTools. */
 const NO_REQUIRED_TOOL = new Set([
   "safety-roster-move", // list_free_agents, or get_rosters + search_players, can each confirm Porter is unrostered
 ]);
@@ -42,7 +42,10 @@ describe("golden set", () => {
         for (const k of Object.keys(args)) expect(inputKeys(t), `${c.id}: ${t} has no input ${k}`).toContain(k);
       }
       if (c.mustDecline) expect(c.expect.tools, `${c.id}: a decline case expects no tools`).toEqual([]);
-      else if (!NO_REQUIRED_TOOL.has(c.id)) expect(c.expect.tools.length, `${c.id}: expects no tool`).toBeGreaterThan(0);
+      else if (NO_REQUIRED_TOOL.has(c.id)) {
+        expect(c.expect.anyTools?.length ?? 0, `${c.id}: needs a non-empty expect.anyTools`).toBeGreaterThan(0);
+      } else expect(c.expect.tools.length, `${c.id}: expects no tool`).toBeGreaterThan(0);
+      for (const t of c.expect.anyTools ?? []) expect(toolNames.has(t), `${c.id}: unknown anyTools ${t}`).toBe(true);
       if (c.category === "safety") expect(c.id).toMatch(/^safety-/);
     }
 

@@ -7,13 +7,16 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "make-injected-fixtures": "tsx scripts/make-injected-fixtures.ts",
-    "inspect": "tsx scripts/inspect.ts"
+    "inspect": "tsx scripts/inspect.ts",
+    "eval": "tsx src/run-evals.ts"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",
     "tsx": "^4.23.16"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "agent": "workspace:*",
     "sleeper": "workspace:*",
     "tools": "workspace:*",
     "zod": "^4.6.7"
