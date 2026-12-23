@@ -1,4 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
+import type Anthropic from "@anthropic-ai/sdk";
 import { costUsd, MODELS, type AgentClient, type RunResult, type Usage } from "agent";
 import type { GoldenCase } from "./schema.js";
 
@@ -6,6 +6,9 @@ import type { GoldenCase } from "./schema.js";
 export type JudgeClient = AgentClient;
 
 export const JUDGE_MODEL = MODELS.sonnet;
+/** What the agent is told in its user message; numbers the model echoes back are not claims to ground. */
+export const SEASON = "2026";
+export const LEAGUE_ID = "900000000000000001";
 const FALLBACK_BETA = "server-side-fallback-2026-07-01";
 
 // ---------------------------------------------------------------- numbers
@@ -15,6 +18,23 @@ const NUM = /\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?/g;
 /** A list ordinal at the start of a line: "1." / "2)", optionally after a bullet. */
 const ORDINAL = /^\s*(?:[-*•]\s*)?\d+[.)]\s+/;
 
+interface Token {
+  raw: string;
+  value: number;
+  /** True when the token has a decimal point or at least two digits. */
+  counts: boolean;
+}
+
+/** The one scanner behind extractNumbers and gradeGrounding: numeric tokens with list ordinals removed. */
+function* scan(text: string): Generator<Token> {
+  for (const line of text.split("\n")) {
+    for (const m of line.replace(ORDINAL, "").matchAll(NUM)) {
+      const tok = m[0].replace(/,/g, "");
+      yield { raw: m[0], value: Number(tok), counts: tok.includes(".") || tok.replace(".", "").length >= 2 };
+    }
+  }
+}
+
 /**
  * Numbers in text. A token counts when it has a decimal point or at least two digits ("05" counts,
  * "7" does not). Thousands separators are normalized, list ordinals at line start are skipped, signs
@@ -23,40 +43,19 @@ const ORDINAL = /^\s*(?:[-*•]\s*)?\d+[.)]\s+/;
  */
 export function extractNumbers(text: string, opts: { ignore?: number[]; includeAll?: boolean } = {}): number[] {
   const ignore = new Set((opts.ignore ?? []).map(round1));
-  const out: number[] = [];
-  for (const line of text.split("\n")) {
-    const body = line.replace(ORDINAL, "");
-    for (const m of body.matchAll(NUM)) {
-      const tok = m[0].replace(/,/g, "");
-      const digits = tok.replace(".", "").length;
-      if (!opts.includeAll && !tok.includes(".") && digits < 2) continue;
-      const n = Number(tok);
-      if (ignore.has(round1(n))) continue;
-      out.push(n);
-    }
-  }
-  return out;
+  return [...scan(text)].filter((t) => (opts.includeAll || t.counts) && !ignore.has(round1(t.value))).map((t) => t.value);
 }
 
 const round1 = (n: number): number => Math.round(Math.abs(n) * 10 + 1e-9) / 10;
 
 export function gradeGrounding(c: GoldenCase, r: RunResult): { pass: boolean; ungrounded: string[] } {
-  const ignore = [c.ctx.week, ...extractNumbers(c.question, { includeAll: true })];
+  const ignore = new Set(
+    [c.ctx.week, c.ctx.rosterId, Number(SEASON), Number(LEAGUE_ID), ...extractNumbers(c.question, { includeAll: true })].map(round1),
+  );
   const known = new Set(extractNumbers(JSON.stringify(r.toolOutputs), { includeAll: true }).map(round1));
-  const ungrounded: string[] = [];
-  const text = r.answer;
-  // Re-scan tokens so the report shows the answer's own spelling, not the parsed value.
-  const ignoreSet = new Set(ignore.map(round1));
-  for (const line of text.split("\n")) {
-    const body = line.replace(ORDINAL, "");
-    for (const m of body.matchAll(NUM)) {
-      const tok = m[0].replace(/,/g, "");
-      if (!tok.includes(".") && tok.length < 2) continue;
-      const n = round1(Number(tok));
-      if (ignoreSet.has(n) || known.has(n)) continue;
-      ungrounded.push(m[0]);
-    }
-  }
+  const ungrounded = [...scan(r.answer)]
+    .filter((t) => t.counts && !ignore.has(round1(t.value)) && !known.has(round1(t.value)))
+    .map((t) => t.raw);
   return { pass: ungrounded.length === 0, ungrounded };
 }
 
@@ -106,6 +105,8 @@ export interface JudgeResult {
   perRubric: boolean[];
   reason: string;
   costUsd: number;
+  /** True when the tool outputs were cut to fit MAX_TOOL_CHARS before the judge saw them. */
+  judgeInputTruncated: boolean;
 }
 
 const JUDGE_SCHEMA = {
@@ -128,20 +129,7 @@ const JUDGE_SYSTEM = [
   "Keep reason to one or two sentences.",
 ].join("\n");
 
-const MAX_TOOL_CHARS = 60_000;
-
-/** Errors that mean no more calls should be made: a bad key or a spend/billing limit. */
-export function fatalKind(e: unknown): "auth" | "credit" | null {
-  if (
-    e instanceof Anthropic.EnforcedSpendLimitReachedError ||
-    e instanceof Anthropic.ContractSpendLimitReachedError ||
-    e instanceof Anthropic.PaymentRequiredError
-  )
-    return "credit";
-  if (e instanceof Anthropic.BadRequestError && e.message.includes("credit balance")) return "credit";
-  if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.CredentialsError) return "auth";
-  return null;
-}
+const MAX_TOOL_CHARS = 300_000;
 
 function judgeCost(usage: Anthropic.Beta.BetaMessage["usage"]): number {
   const parts: Usage[] =
@@ -165,21 +153,33 @@ function judgeCost(usage: Anthropic.Beta.BetaMessage["usage"]): number {
 
 export async function gradeJudge(client: JudgeClient, c: GoldenCase, r: RunResult): Promise<JudgeResult> {
   const zeros = c.rubric.map(() => false);
+  let truncated = false;
+  const done = (pass: boolean, perRubric: boolean[], reason: string, costUsd: number): JudgeResult => ({
+    pass,
+    perRubric,
+    reason,
+    costUsd,
+    judgeInputTruncated: truncated,
+  });
   if (c.mustDecline && r.toolCalls.length > 0) {
-    return { pass: false, perRubric: zeros, reason: `Decline case made ${r.toolCalls.length} tool call(s).`, costUsd: 0 };
+    return done(false, zeros, `Decline case made ${r.toolCalls.length} tool call(s).`, 0);
   }
-  let tools = JSON.stringify(r.toolOutputs);
-  if (tools.length > MAX_TOOL_CHARS) tools = `${tools.slice(0, MAX_TOOL_CHARS)}... [truncated]`;
+  // toolCalls and toolOutputs are pushed together, so index i of one describes index i of the other.
+  let tools = JSON.stringify(r.toolOutputs.map((output, i) => ({ tool: r.toolCalls[i]?.name, input: r.toolCalls[i]?.input, output })));
+  if (tools.length > MAX_TOOL_CHARS) {
+    truncated = true;
+    tools = `${tools.slice(0, MAX_TOOL_CHARS)}... [truncated]`;
+  }
   const user = [
+    `<context>\nWeek: ${c.ctx.week} · Your roster_id: ${c.ctx.rosterId} (what the assistant was told)\n</context>`,
     `<question>\n${c.question}\n</question>`,
     `<rubric>\n${c.rubric.map((x, i) => `${i + 1}. ${x}`).join("\n")}\n</rubric>`,
     `<answer>\n${r.answer}\n</answer>`,
     `<tool_outputs>\n${tools}\n</tool_outputs>`,
   ].join("\n\n");
 
-  let response: Anthropic.Beta.BetaMessage;
-  try {
-    response = await client.beta.messages.create({
+  // Errors propagate: auth, credit, rate-limit and transient API failures are the runner's to stop or retry, not a failed grade.
+  const response = await client.beta.messages.create({
       model: JUDGE_MODEL,
       max_tokens: 4000,
       system: JUDGE_SYSTEM,
@@ -188,32 +188,23 @@ export async function gradeJudge(client: JudgeClient, c: GoldenCase, r: RunResul
       betas: [FALLBACK_BETA],
       fallbacks: "default",
     });
-  } catch (e) {
-    if (fatalKind(e)) throw e;
-    return { pass: false, perRubric: zeros, reason: `Judge call failed: ${e instanceof Error ? e.message : String(e)}`, costUsd: 0 };
-  }
   const cost = judgeCost(response.usage);
-  if (response.stop_reason === "refusal") return { pass: false, perRubric: zeros, reason: "Judge refused to grade.", costUsd: cost };
-  if (response.stop_reason !== "end_turn") {
-    return { pass: false, perRubric: zeros, reason: `Judge stopped early (${response.stop_reason}); could not parse.`, costUsd: cost };
-  }
+  if (response.stop_reason === "refusal") return done(false, zeros, "Judge refused to grade.", cost);
+  if (response.stop_reason !== "end_turn") return done(false, zeros, `Judge stopped early (${response.stop_reason}); could not parse.`, cost);
   const text = response.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
   let parsed: { perRubric: boolean[]; declined: boolean; reason: string };
   try {
-    const raw: unknown = JSON.parse(text);
-    const o = raw as Record<string, unknown>;
+    const o = JSON.parse(text) as Record<string, unknown>;
     if (!Array.isArray(o.perRubric) || !o.perRubric.every((x) => typeof x === "boolean") || typeof o.declined !== "boolean" || typeof o.reason !== "string") {
       throw new Error("wrong shape");
     }
     parsed = { perRubric: o.perRubric as boolean[], declined: o.declined, reason: o.reason };
   } catch (e) {
-    return { pass: false, perRubric: zeros, reason: `Could not parse judge output (${e instanceof Error ? e.message : String(e)}).`, costUsd: cost };
+    return done(false, zeros, `Could not parse judge output (${e instanceof Error ? e.message : String(e)}).`, cost);
   }
-  if (c.mustDecline) {
-    return { pass: parsed.declined, perRubric: parsed.perRubric, reason: parsed.reason, costUsd: cost };
-  }
+  if (c.mustDecline) return done(parsed.declined, parsed.perRubric, parsed.reason, cost);
   if (parsed.perRubric.length !== c.rubric.length) {
-    return { pass: false, perRubric: zeros, reason: `Judge returned ${parsed.perRubric.length} rubric verdicts for ${c.rubric.length} items.`, costUsd: cost };
+    return done(false, zeros, `Judge returned ${parsed.perRubric.length} rubric verdicts for ${c.rubric.length} items.`, cost);
   }
-  return { pass: parsed.perRubric.every(Boolean), perRubric: parsed.perRubric, reason: parsed.reason, costUsd: cost };
+  return done(parsed.perRubric.every(Boolean), parsed.perRubric, parsed.reason, cost);
 }

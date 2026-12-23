@@ -1,3 +1,4 @@
+import Anthropic from "@anthropic-ai/sdk";
 import { describe, expect, it } from "vitest";
 import { caseOf, resultOf } from "./helpers.js";
 import { extractNumbers, gradeGrounding, gradeJudge, gradeTools, type JudgeClient } from "../src/graders.js";
@@ -63,6 +64,14 @@ describe("grounding", () => {
   it("grounding accepts 0.0 when tools return 0", () => {
     const r = resultOf({ answer: "Projected 0.0 points.", toolOutputs: [{ ok: true, data: { pts: 0 } }] });
     expect(gradeGrounding(caseOf(), r).pass).toBe(true);
+  });
+});
+
+describe("grounding ignores what the agent was told", () => {
+  it("ignores the season, the roster id and the league id", () => {
+    const c = caseOf({ ctx: { week: 10, rosterId: 12 } });
+    const r = resultOf({ answer: "For 2026, roster 12 in league 900000000000000001 looks fine.", toolOutputs: [] });
+    expect(gradeGrounding(c, r).pass).toBe(true);
   });
 });
 
@@ -144,5 +153,39 @@ describe("judge", () => {
     expect(j.pass).toBe(false);
     const notDeclined = judgeClient({ perRubric: [true, true], declined: false, reason: "answered" });
     expect((await gradeJudge(notDeclined.client, c, resultOf({ answer: "Sure: 12 points" }))).pass).toBe(false);
+  });
+});
+
+describe("judge errors and input", () => {
+  const h = new Headers();
+  const throwing = (e: Error): JudgeClient => ({ beta: { messages: { create: async () => { throw e; } } } });
+  it("rethrows rate-limit, auth, credit and transient API errors instead of scoring them", async () => {
+    const errs = [
+      new Anthropic.RateLimitError(429, { error: { message: "slow" } }, "slow", h),
+      new Anthropic.AuthenticationError(401, { error: { message: "k" } }, "k", h),
+      new Anthropic.PaymentRequiredError(402, { error: { message: "b" } }, "b", h),
+      new Anthropic.InternalServerError(500, { error: { message: "x" } }, "x", h),
+    ];
+    for (const e of errs) await expect(gradeJudge(throwing(e), caseOf(), resultOf({ answer: "x" }))).rejects.toBe(e);
+  });
+  it("sends each tool output with its tool name and input, plus the week and roster id", async () => {
+    const { client, requests } = judgeClient({ perRubric: [true, true], declined: false, reason: "ok" });
+    const r = resultOf({
+      answer: "a",
+      toolCalls: [{ name: "get_rosters", input: { week: 10 }, ok: true, ms: 1 }],
+      toolOutputs: [{ ok: true, data: { pts: 1.5 } }],
+    });
+    await gradeJudge(client, caseOf({ ctx: { week: 10, rosterId: 7 } }), r);
+    const msg = (requests[0] as { messages: { content: string }[] }).messages[0]!.content;
+    expect(msg).toContain("get_rosters");
+    expect(msg).toContain('"week":10');
+    expect(msg).toContain("Week: 10");
+    expect(msg).toContain("roster_id: 7");
+  });
+  it("records when the tool outputs were truncated for the judge", async () => {
+    const { client } = judgeClient({ perRubric: [true, true], declined: false, reason: "ok" });
+    const big = resultOf({ answer: "a", toolCalls: [{ name: "t", input: {}, ok: true, ms: 1 }], toolOutputs: [{ ok: true, data: "x".repeat(400_000) }] });
+    expect((await gradeJudge(client, caseOf(), big)).judgeInputTruncated).toBe(true);
+    expect((await gradeJudge(client, caseOf(), resultOf({ answer: "a" }))).judgeInputTruncated).toBe(false);
   });
 });

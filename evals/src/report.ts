@@ -4,19 +4,27 @@ import type { ModelKey } from "agent";
 import type { JudgeResult } from "./graders.js";
 import type { gradeGrounding, gradeTools } from "./graders.js";
 
-export type StoppedReason = "budget" | "credit" | "auth" | null;
+/** Why a run ended before every case ran. "interrupted" is Ctrl-C; "error" is an unexpected throw. */
+export type StoppedReason = "budget" | "credit" | "auth" | "rate_limit" | "error" | "interrupted" | null;
 
 export interface CaseResult {
   id: string;
   category: string;
   trial: number;
+  /** "error" = the API failed twice (or the judge did); the case is left out of rates, latency and $/task. */
+  status: "ok" | "error";
+  /** Set on error cases. */
+  error?: string;
   pass: boolean;
   tools: ReturnType<typeof gradeTools>;
   grounding: ReturnType<typeof gradeGrounding>;
   judge: JudgeResult;
   latencyMs: number;
-  /** Agent cost plus judge cost. */
+  /** Agent plus judge, including any retried attempts. */
   costUsd: number;
+  /** The final attempt's agent cost. */
+  agentCostUsd: number;
+  judgeCostUsd: number;
   fallbackRan: boolean;
 }
 
@@ -25,8 +33,14 @@ export interface EvalSummary {
   byCategory: Record<string, number>;
   latencyP50Ms: number;
   latencyP95Ms: number;
+  /** Mean AGENT-only cost per graded case; what a visitor's question costs. Excludes the judge. */
   costPerTaskUsd: number;
+  /** Judge cost over graded cases. */
+  judgeCostUsd: number;
+  /** Everything spent: agent + judge, retries, and cases cut short by a stop. */
   totalCostUsd: number;
+  /** Cases left out of the rates because the API failed. */
+  errorCases: number;
   fallbackRuns: number;
   stoppedForBudget: boolean;
   /** Why the run ended early; "auth" (no or bad credentials) is an addition to budget/credit. */
@@ -50,9 +64,9 @@ export function percentile(values: number[], p: number): number {
   return sorted[Math.min(rank, sorted.length) - 1]!;
 }
 
-export function summarize(cases: CaseResult[], stoppedReason: StoppedReason): EvalSummary {
+export function summarize(all: CaseResult[], stoppedReason: StoppedReason, extraCostUsd = 0): EvalSummary {
+  const cases = all.filter((c) => c.status === "ok");
   const n = cases.length;
-  const total = cases.reduce((s, c) => s + c.costUsd, 0);
   const cats: Record<string, { pass: number; n: number }> = {};
   for (const c of cases) {
     const e = (cats[c.category] ??= { pass: 0, n: 0 });
@@ -65,8 +79,10 @@ export function summarize(cases: CaseResult[], stoppedReason: StoppedReason): Ev
     byCategory: Object.fromEntries(Object.entries(cats).map(([k, v]) => [k, v.pass / v.n])),
     latencyP50Ms: percentile(lat, 50),
     latencyP95Ms: percentile(lat, 95),
-    costPerTaskUsd: n ? total / n : 0,
-    totalCostUsd: total,
+    costPerTaskUsd: n ? cases.reduce((s, c) => s + c.agentCostUsd, 0) / n : 0,
+    judgeCostUsd: cases.reduce((s, c) => s + c.judgeCostUsd, 0),
+    totalCostUsd: all.reduce((s, c) => s + c.costUsd, 0) + extraCostUsd,
+    errorCases: all.length - n,
     fallbackRuns: cases.filter((c) => c.fallbackRan).length,
     stoppedForBudget: stoppedReason === "budget",
     stoppedReason,
@@ -100,15 +116,17 @@ export function renderLatest(resultsDir: string): string {
   const lines = [
     "# Eval results",
     "",
-    "| Model | Label | Date | Trials | Pass rate | p50 | p95 | $/task | Fallback runs |",
+    "| Model | Label | Date | Trials | Pass rate | p50 | p95 | $/task (agent only) | Fallback runs |",
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
   ];
   for (const r of rows) {
     const s = r.summary;
-    const passed = r.cases.filter((c) => c.pass).length;
-    const partial = s.stoppedReason ? ` (partial: ${s.stoppedReason})` : "";
+    const graded = r.cases.filter((c) => c.status === "ok");
+    const passed = graded.filter((c) => c.pass).length;
+    const errs = s.errorCases ?? 0;
+    const partial = (errs ? `, ${errs} error${errs === 1 ? "" : "s"}` : "") + (s.stoppedReason ? ` (partial: ${s.stoppedReason})` : "");
     lines.push(
-      `| ${r.model} | ${r.label} | ${r.date} | ${r.trials} | ${pct(s.passRate)} (${passed}/${r.cases.length})${partial} | ${secs(s.latencyP50Ms)} | ${secs(s.latencyP95Ms)} | ${usd(s.costPerTaskUsd)} | ${s.fallbackRuns} |`,
+      `| ${r.model} | ${r.label} | ${r.date} | ${r.trials} | ${pct(s.passRate)} (${passed}/${graded.length})${partial} | ${secs(s.latencyP50Ms)} | ${secs(s.latencyP95Ms)} | ${usd(s.costPerTaskUsd)} | ${s.fallbackRuns} |`,
     );
   }
   return `${lines.join("\n")}\n`;

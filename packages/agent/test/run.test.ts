@@ -236,7 +236,7 @@ describe("runAgent edge paths", () => {
     expect(r.turns).toBe(1);
     expect(r.usage.input).toBe(10);
     expect(r.answer).toBe("");
-    expect(events.at(-1)).toMatchObject({ type: "error", kind: "api" });
+    expect(events.at(-1)).toMatchObject({ type: "error", kind: "rate_limit" });
   });
 
   it("max_tokens returns the partial text with an error event", async () => {
@@ -318,8 +318,12 @@ describe("runAgent edge paths", () => {
 describe("runAgent API errors", () => {
   const h = new Headers();
   const cases: Array<[string, Error, string]> = [
-    ["rate limit", new Anthropic.RateLimitError(429, { error: { message: "slow down" } }, "slow down", h), "api"],
-    ["auth", new Anthropic.AuthenticationError(401, { error: { message: "bad key" } }, "bad key", h), "api"],
+    ["rate limit", new Anthropic.RateLimitError(429, { error: { message: "slow down" } }, "slow down", h), "rate_limit"],
+    ["auth", new Anthropic.AuthenticationError(401, { error: { message: "bad key" } }, "bad key", h), "auth"],
+    ["permission denied", new Anthropic.PermissionDeniedError(403, { error: { message: "no" } }, "no", h), "auth"],
+    ["missing credentials", new Anthropic.CredentialsError("no key"), "auth"],
+    ["overloaded", new Anthropic.OverloadedError(529, { error: { message: "busy" } }, "busy", h), "api"],
+    ["connection", new Anthropic.APIConnectionError({ message: "down" }), "api"],
     ["credit", new Anthropic.BadRequestError(400, { error: { message: "Your credit balance is too low" } }, "Your credit balance is too low", h), "credit"],
     ["other bad request", new Anthropic.BadRequestError(400, { error: { message: "nope" } }, "nope", h), "api"],
     ["enforced spend limit", new Anthropic.EnforcedSpendLimitReachedError(429, { error: { message: "monthly cap" } }, "monthly cap", h), "credit"],

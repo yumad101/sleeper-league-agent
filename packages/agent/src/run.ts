@@ -11,11 +11,32 @@ export interface AgentClient {
   beta: { messages: { create(params: CreateParams): PromiseLike<BetaMessage> } };
 }
 
+export type ErrorKind = "refusal" | "max_turns" | "api" | "credit" | "auth" | "rate_limit";
+
+/**
+ * Classifies an SDK error by class, never by message text. Spend-limit classes are RateLimitError
+ * subclasses, so they come first. Returns null for anything that is not an API/credential error (a bug).
+ */
+export function classifyApiError(e: unknown): "credit" | "auth" | "rate_limit" | "api" | null {
+  if (
+    e instanceof Anthropic.EnforcedSpendLimitReachedError ||
+    e instanceof Anthropic.ContractSpendLimitReachedError ||
+    e instanceof Anthropic.PaymentRequiredError
+  )
+    return "credit";
+  if (e instanceof Anthropic.BadRequestError && e.message.includes("credit balance")) return "credit";
+  if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError || e instanceof Anthropic.CredentialsError)
+    return "auth";
+  if (e instanceof Anthropic.RateLimitError) return "rate_limit";
+  if (e instanceof Anthropic.APIError) return "api";
+  return null;
+}
+
 export type AgentEvent =
   | { type: "tool_call"; name: string; input: unknown }
   | { type: "tool_result"; name: string; ok: boolean; ms: number }
   | { type: "final"; answer: string }
-  | { type: "error"; kind: "refusal" | "max_turns" | "api" | "credit"; message: string };
+  | { type: "error"; kind: ErrorKind; message: string };
 
 export interface RunResult {
   answer: string;
@@ -111,7 +132,7 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
     servedBy,
     fallbackRan,
   });
-  const fail = (kind: "refusal" | "max_turns" | "api" | "credit", message: string, reason: string): RunResult => {
+  const fail = (kind: ErrorKind, message: string, reason: string): RunResult => {
     stopReason = reason;
     onEvent?.({ type: "error", kind, message });
     return finish();
@@ -122,23 +143,9 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
     try {
       response = await client.beta.messages.create(buildRequest(opts, messages));
     } catch (e) {
-      // Spend caps and billing errors first: the two spend-limit classes are RateLimitError subclasses
-      // (a 429 enforced_spend_limit_reached is the monthly cap, not a rate limit), so they must precede any generic check.
-      if (
-        e instanceof Anthropic.EnforcedSpendLimitReachedError ||
-        e instanceof Anthropic.ContractSpendLimitReachedError ||
-        e instanceof Anthropic.PaymentRequiredError
-      ) {
-        return fail("credit", e.message, "credit");
-      }
-      if (e instanceof Anthropic.BadRequestError && e.message.includes("credit balance")) {
-        return fail("credit", e.message, "credit");
-      }
-      if (e instanceof Anthropic.APIError) {
-        // RateLimitError and AuthenticationError are APIErrors too; all are reported as "api".
-        return fail("api", e.message, "api_error");
-      }
-      throw e; // a bug, not an API failure
+      const kind = classifyApiError(e);
+      if (!kind) throw e; // a bug, not an API failure
+      return fail(kind, e instanceof Error ? e.message : String(e), kind === "api" ? "api_error" : kind);
     }
     turns++;
     // Top-level usage covers only the attempt that produced the returned message. When

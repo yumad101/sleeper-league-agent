@@ -1,25 +1,24 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { MODELS, runAgent as realRunAgent, type AgentClient, type AgentEvent, type ModelKey, type RunOpts, type RunResult } from "agent";
+import { classifyApiError, MODELS, runAgent as realRunAgent, type AgentClient, type AgentEvent, type ModelKey, type RunOpts, type RunResult } from "agent";
 import { createFixtureSource, type SleeperSource } from "sleeper";
 import type { ToolContext } from "tools";
-import { fatalKind, gradeGrounding, gradeJudge, gradeTools, type JudgeClient, type JudgeResult } from "./graders.js";
+import { gradeGrounding, gradeJudge, gradeTools, LEAGUE_ID, SEASON, type JudgeClient, type JudgeResult } from "./graders.js";
 import { renderLatest, summarize, type CaseResult, type EvalReport, type StoppedReason } from "./report.js";
 import { DEFAULT_FIXTURE, loadGolden, type GoldenCase } from "./schema.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const EVALS_DIR = join(HERE, "..");
 const REPO = join(EVALS_DIR, "..");
-const LEAGUE_ID = "900000000000000001";
 const DEFAULT_ESTIMATE_USD = 0.5;
 
 export interface EvalOpts {
   models: ModelKey[];
   trials: number;
-  /** Total USD cap across all models in this run. */
+  /** Total USD cap across all models in this run (agent + judge). */
   budget: number;
   label: string;
   concurrency?: number;
@@ -29,6 +28,10 @@ export interface EvalOpts {
   cases?: GoldenCase[];
   /** YYYY-MM-DD; default today, local. */
   date?: string;
+  /** Wait before the single retry of a transient API failure; default 1000. */
+  retryDelayMs?: number;
+  /** Aborting stops the run after in-flight cases settle; the partial report is still written. */
+  signal?: AbortSignal;
 }
 
 export interface EvalDeps {
@@ -40,13 +43,20 @@ export interface EvalDeps {
 const localDate = (d = new Date()): string =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
-const AUTH_MESSAGE = /\b401\b|authenticat|x-api-key|api[ _-]?key|credential/i;
+type Fatal = "credit" | "auth" | "rate_limit";
+type Attempt =
+  | { kind: "ok"; r: RunResult; judge: JudgeResult }
+  | { kind: "fatal"; reason: Fatal; cost: number }
+  | { kind: "transient"; message: string; cost: number };
+
+const isFatal = (k: string | null | undefined): k is Fatal => k === "credit" || k === "auth" || k === "rate_limit";
 
 export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalReport[]> {
   const { models, trials, budget, label } = opts;
   const concurrency = Math.max(1, opts.concurrency ?? 4);
   const resultsDir = opts.resultsDir ?? join(EVALS_DIR, "results");
   const date = opts.date ?? localDate();
+  const retryDelayMs = opts.retryDelayMs ?? 1000;
   const cases = opts.cases ?? loadGolden(join(EVALS_DIR, "golden", "nba.jsonl"));
   mkdirSync(resultsDir, { recursive: true });
 
@@ -55,113 +65,205 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
     const fx = c.fixture ?? DEFAULT_FIXTURE;
     let src = sources.get(fx);
     if (!src) sources.set(fx, (src = createFixtureSource(join(REPO, "fixtures", fx))));
-    return { src, sport: "nba", season: "2026", week: c.ctx.week, leagueId: LEAGUE_ID };
+    return { src, sport: "nba", season: SEASON, week: c.ctx.week, leagueId: LEAGUE_ID };
   };
 
   const jobs = models.flatMap((model) => Array.from({ length: trials }, (_, trial) => cases.map((c) => ({ model, trial, c }))).flat());
   const results = new Map<ModelKey, CaseResult[]>(models.map((m) => [m, []]));
+  /** Per-model running mean of (agent + judge) cost per graded case, for the budget estimate. */
   const done = new Map<ModelKey, { n: number; cost: number }>(models.map((m) => [m, { n: 0, cost: 0 }]));
+  /** Per-model spend that is not in any recorded case: failed attempts and cases cut short by a stop. */
+  const extra = new Map<ModelKey, number>(models.map((m) => [m, 0]));
   let spent = 0;
   let reserved = 0;
+  let inFlight = 0;
   let stopped: StoppedReason = null;
+  let crash: { e: unknown } | undefined;
   let next = 0;
+  const waiters: Array<() => void> = [];
+  const wake = (): void => void waiters.splice(0).forEach((f) => f());
+  opts.signal?.addEventListener("abort", wake);
 
   const estimate = (m: ModelKey): number => {
     const d = done.get(m)!;
     return d.n ? d.cost / d.n : DEFAULT_ESTIMATE_USD;
   };
 
-  async function worker(): Promise<void> {
-    for (;;) {
-      if (stopped) return;
-      const job = jobs[next];
-      if (!job) return;
-      // Single synchronous section: check and reserve before any await, so concurrent workers cannot overspend.
-      const est = estimate(job.model);
-      if (spent + reserved + est > budget) {
-        stopped = "budget";
-        return;
+  const writeModel = (model: ModelKey, final: boolean): EvalReport => {
+    const cs = [...results.get(model)!];
+    // Concurrency finishes cases out of order; report them in golden order.
+    cs.sort((a, b) => a.trial - b.trial || cases.findIndex((x) => x.id === a.id) - cases.findIndex((x) => x.id === b.id));
+    const incomplete = cs.length < cases.length * trials;
+    const reason: StoppedReason = incomplete ? (final ? stopped : (stopped ?? "interrupted")) : null;
+    const report: EvalReport = { label, date, model, trials, cases: cs, summary: summarize(cs, reason, extra.get(model)!) };
+    if (cs.length > 0) {
+      const file = join(resultsDir, `${date}-${label}-${model}.json`);
+      writeFileSync(`${file}.tmp`, `${JSON.stringify(report, null, 2)}\n`);
+      renameSync(`${file}.tmp`, file);
+    }
+    return report;
+  };
+
+  /** One try at a case: agent run, then grading. Never throws for API failures; bugs propagate. */
+  async function attempt(model: ModelKey, c: GoldenCase): Promise<Attempt> {
+    let agentCost = 0;
+    try {
+      let errorEvent: Extract<AgentEvent, { type: "error" }> | undefined;
+      const r = await deps.runAgent({
+        client: deps.agentClient,
+        model,
+        question: c.question,
+        ctx: ctxFor(c),
+        rosterId: c.ctx.rosterId,
+        onEvent: (e) => {
+          if (e.type === "error") errorEvent = e;
+        },
+      });
+      agentCost = r.costUsd;
+      if (isFatal(errorEvent?.kind)) return { kind: "fatal", reason: errorEvent.kind, cost: agentCost };
+      if (errorEvent?.kind === "api" && r.stopReason === "api_error") {
+        return { kind: "transient", message: errorEvent.message, cost: agentCost };
       }
-      next++;
-      reserved += est;
-      let outcome: { result: CaseResult; cost: number } | { fatal: "auth" | "credit"; cost: number };
-      try {
-        outcome = await runOne(job.model, job.trial, job.c);
-      } catch (e) {
-        const kind = fatalKind(e);
-        if (!kind) throw e;
-        outcome = { fatal: kind, cost: 0 };
-      }
-      reserved -= est;
-      spent += outcome.cost;
-      if ("fatal" in outcome) {
-        stopped ??= outcome.fatal;
-        return;
-      }
-      results.get(job.model)!.push(outcome.result);
-      const d = done.get(job.model)!;
-      d.n++;
-      d.cost += outcome.cost;
+      const judge: JudgeResult = r.answer.trim()
+        ? await gradeJudge(deps.judgeClient, c, r)
+        : {
+            pass: false,
+            perRubric: c.rubric.map(() => false),
+            reason: `No answer (${errorEvent ? `${errorEvent.kind}: ${errorEvent.message}` : r.stopReason}).`,
+            costUsd: 0,
+            judgeInputTruncated: false,
+          };
+      return { kind: "ok", r, judge };
+    } catch (e) {
+      const kind = classifyApiError(e);
+      if (isFatal(kind)) return { kind: "fatal", reason: kind, cost: agentCost };
+      if (kind === "api") return { kind: "transient", message: e instanceof Error ? e.message : String(e), cost: agentCost };
+      throw e; // a bug
     }
   }
 
-  async function runOne(
-    model: ModelKey,
-    trial: number,
-    c: GoldenCase,
-  ): Promise<{ result: CaseResult; cost: number } | { fatal: "auth" | "credit"; cost: number }> {
-    let errorEvent: Extract<AgentEvent, { type: "error" }> | undefined;
-    const r = await deps.runAgent({
-      client: deps.agentClient,
-      model,
-      question: c.question,
-      ctx: ctxFor(c),
-      rosterId: c.ctx.rosterId,
-      onEvent: (e) => {
-        if (e.type === "error") errorEvent = e;
-      },
-    });
-    if (errorEvent?.kind === "credit" || r.stopReason === "credit") return { fatal: "credit", cost: r.costUsd };
-    if (errorEvent?.kind === "api" && AUTH_MESSAGE.test(errorEvent.message)) return { fatal: "auth", cost: r.costUsd };
-
-    const tools = gradeTools(c, r);
-    const grounding = gradeGrounding(c, r);
-    const judge: JudgeResult = r.answer.trim()
-      ? await gradeJudge(deps.judgeClient, c, r)
-      : {
-          pass: false,
-          perRubric: c.rubric.map(() => false),
-          reason: `No answer (${errorEvent ? `${errorEvent.kind}: ${errorEvent.message}` : r.stopReason}).`,
-          costUsd: 0,
+  async function runCase(model: ModelKey, trial: number, c: GoldenCase): Promise<{ result?: CaseResult; fatal?: Fatal; wasted: number }> {
+    let wasted = 0;
+    let lastMessage = "";
+    for (let tries = 0; tries < 2; tries++) {
+      const out = await attempt(model, c);
+      if (out.kind === "fatal") return { fatal: out.reason, wasted: wasted + out.cost };
+      if (out.kind === "ok") {
+        const { r, judge } = out;
+        const tools = gradeTools(c, r);
+        const grounding = gradeGrounding(c, r);
+        return {
+          wasted,
+          result: {
+            id: c.id,
+            category: c.category,
+            trial,
+            status: "ok",
+            pass: tools.pass && grounding.pass && judge.pass,
+            tools,
+            grounding,
+            judge,
+            latencyMs: r.latencyMs,
+            costUsd: r.costUsd + judge.costUsd,
+            agentCostUsd: r.costUsd,
+            judgeCostUsd: judge.costUsd,
+            fallbackRan: r.fallbackRan,
+          },
         };
-    const cost = r.costUsd + judge.costUsd;
+      }
+      wasted += out.cost;
+      lastMessage = out.message;
+      if (tries === 0 && retryDelayMs > 0) await new Promise((res) => setTimeout(res, retryDelayMs));
+    }
     return {
-      cost,
+      wasted,
       result: {
         id: c.id,
         category: c.category,
         trial,
-        pass: tools.pass && grounding.pass && judge.pass,
-        tools,
-        grounding,
-        judge,
-        latencyMs: r.latencyMs,
-        costUsd: cost,
-        fallbackRan: r.fallbackRan,
+        status: "error",
+        error: lastMessage,
+        pass: false,
+        tools: { pass: false, missing: c.expect.tools, forbiddenUsed: [], argMismatches: [], missingAny: false },
+        grounding: { pass: false, ungrounded: [] },
+        judge: { pass: false, perRubric: c.rubric.map(() => false), reason: `API error: ${lastMessage}`, costUsd: 0, judgeInputTruncated: false },
+        latencyMs: 0,
+        costUsd: 0,
+        agentCostUsd: 0,
+        judgeCostUsd: 0,
+        fallbackRan: false,
       },
     };
   }
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  async function worker(): Promise<void> {
+    try {
+      for (;;) {
+        if (stopped) return;
+        if (opts.signal?.aborted) {
+          stopped = "interrupted";
+          return;
+        }
+        const job = jobs[next];
+        if (!job) return;
+        // Check and reserve with no await in between, so concurrent workers cannot overspend.
+        const est = estimate(job.model);
+        if (spent + reserved + est > budget) {
+          // Reservations are pessimistic: wait for in-flight cases to settle and re-check before giving up.
+          if (inFlight > 0) {
+            await new Promise<void>((res) => waiters.push(res));
+            continue;
+          }
+          stopped = "budget";
+          return;
+        }
+        next++;
+        reserved += est;
+        inFlight++;
+        let out: Awaited<ReturnType<typeof runCase>>;
+        try {
+          out = await runCase(job.model, job.trial, job.c);
+        } finally {
+          reserved -= est;
+          inFlight--;
+          wake();
+        }
+        const caseCost = out.result?.costUsd ?? 0;
+        spent += caseCost + out.wasted;
+        extra.set(job.model, extra.get(job.model)! + out.wasted);
+        if (out.fatal) {
+          stopped ??= out.fatal;
+          return;
+        }
+        results.get(job.model)!.push(out.result!);
+        if (out.result!.status === "ok") {
+          const d = done.get(job.model)!;
+          d.n++;
+          d.cost += caseCost;
+        }
+        writeModel(job.model, false);
+      }
+    } finally {
+      wake();
+    }
+  }
 
-  const reports: EvalReport[] = models.map((model) => {
-    const cs = results.get(model)!;
-    // Concurrency finishes cases out of order; report them in golden order.
-    cs.sort((a, b) => a.trial - b.trial || cases.findIndex((x) => x.id === a.id) - cases.findIndex((x) => x.id === b.id));
-    return { label, date, model, trials, cases: cs, summary: summarize(cs, stopped) };
-  });
-  for (const r of reports) writeFileSync(join(resultsDir, `${r.date}-${r.label}-${r.model}.json`), `${JSON.stringify(r, null, 2)}\n`);
+  try {
+    await Promise.all(
+      Array.from({ length: concurrency }, () =>
+        worker().catch((e: unknown) => {
+          crash ??= { e };
+          stopped ??= "error";
+          wake();
+        }),
+      ),
+    );
+  } finally {
+    opts.signal?.removeEventListener("abort", wake);
+  }
+  const reports = models.map((m) => writeModel(m, true));
   writeFileSync(join(resultsDir, "latest.md"), renderLatest(resultsDir));
+  if (crash) throw crash.e;
   return reports;
 }
 
@@ -237,21 +339,44 @@ async function main(): Promise<void> {
     return;
   }
   const client = new Anthropic(); // picks up ANTHROPIC_API_KEY or an `ant auth login` profile
-  const reports = await runEvals({ ...opts, cases }, { runAgent: realRunAgent, agentClient: client, judgeClient: client });
+  const NO_CREDS = "No valid Anthropic credentials. Set ANTHROPIC_API_KEY or run `ant auth login`, then rerun. Nothing was run or written.";
+  try {
+    await client.models.list(); // free and cheap: fails fast on missing or bad credentials before any case runs
+  } catch (e) {
+    if (classifyApiError(e) === "auth") {
+      console.error(NO_CREDS);
+      process.exitCode = 1;
+      return;
+    }
+    console.error(`Credential preflight skipped (${e instanceof Error ? e.message : String(e)}).`);
+  }
+  const ac = new AbortController();
+  process.once("SIGINT", () => {
+    console.error("\nInterrupted: finishing in-flight cases, then writing the partial report. Ctrl-C again to quit now.");
+    ac.abort();
+    process.once("SIGINT", () => process.exit(130));
+  });
+  const reports = await runEvals({ ...opts, cases, signal: ac.signal }, { runAgent: realRunAgent, agentClient: client, judgeClient: client });
   for (const r of reports) {
     const s = r.summary;
-    console.log(`${r.model}: ${(s.passRate * 100).toFixed(1)}% over ${r.cases.length} cases, p50 ${(s.latencyP50Ms / 1000).toFixed(1)}s, $${s.totalCostUsd.toFixed(2)}`);
+    if (r.cases.length === 0) {
+      console.log(`${r.model}: no cases completed, no report written`);
+      continue;
+    }
+    console.log(
+      `${r.model}: ${(s.passRate * 100).toFixed(1)}% over ${r.cases.length - s.errorCases} graded cases (${s.errorCases} errors), p50 ${(s.latencyP50Ms / 1000).toFixed(1)}s, agent $${s.costPerTaskUsd.toFixed(3)}/task, total $${s.totalCostUsd.toFixed(2)}`,
+    );
   }
-  const reason = reports[0]?.summary.stoppedReason;
-  if (reason === "auth") {
-    console.error("No valid Anthropic credentials. Set ANTHROPIC_API_KEY or run `ant auth login`, then rerun. A partial report was written.");
-    process.exitCode = 1;
-  } else if (reason === "credit") {
-    console.error("Stopped: the API spend limit or credit balance was reached. A partial report was written.");
-    process.exitCode = 1;
-  } else if (reason === "budget") {
-    console.error("Stopped: the --budget cap would have been exceeded. A partial report was written.");
-  }
+  const reason = reports.map((r) => r.summary.stoppedReason).find(Boolean) ?? null;
+  const MESSAGES: Record<string, string> = {
+    auth: NO_CREDS.replace(" Nothing was run or written.", " A partial report was written if any case completed."),
+    credit: "Stopped: the API spend limit or credit balance was reached. A partial report was written.",
+    rate_limit: "Stopped: the API rate limit was hit (429). A partial report was written; wait and rerun.",
+    budget: "Stopped: the --budget cap would have been exceeded. A partial report was written.",
+    interrupted: "Interrupted. A partial report was written.",
+  };
+  if (reason) console.error(MESSAGES[reason] ?? `Stopped: ${reason}.`);
+  if (reason && reason !== "budget") process.exitCode = 1;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
