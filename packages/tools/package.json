@@ -1,0 +1,21 @@
+{
+  "name": "tools",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "sleeper": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}
