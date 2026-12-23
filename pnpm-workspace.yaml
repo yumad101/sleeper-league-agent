@@ -2,3 +2,5 @@ packages:
   - "packages/*"
   - "evals"
   - "apps/*"
+allowBuilds:
+  esbuild: true
