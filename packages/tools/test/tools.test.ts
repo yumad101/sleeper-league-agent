@@ -23,6 +23,10 @@ describe("tools", () => {
       if (Array.isArray(node)) return node.forEach((n, i) => walk(n, `${path}[${i}]`));
       if (!node || typeof node !== "object") return;
       const o = node as Record<string, unknown>;
+      expect(Array.isArray(o.type), `${path} must not use a type array`).toBe(false);
+      if (o.anyOf) {
+        expect(o.anyOf).toEqual([{ type: expect.any(String) }, { type: "null" }]);
+      }
       if (o.type === "object" || o.properties) {
         expect(o.additionalProperties, `${path} additionalProperties`).toBe(false);
         const props = Object.keys((o.properties as object) ?? {}).sort();
@@ -39,6 +43,15 @@ describe("tools", () => {
       expect(t.description?.length).toBeGreaterThan(10);
       walk(t.input_schema, t.name);
     }
+  });
+
+  it("nullable fields use anyOf with the description lifted to the property", () => {
+    const t = toAnthropicTools(TOOLS).find((x) => x.name === "search_players")!;
+    const props = (t.input_schema as { properties: Record<string, unknown> }).properties;
+    expect(props.team).toEqual({
+      description: "Team abbreviation such as 'LAL', or null for any.",
+      anyOf: [{ type: "string" }, { type: "null" }],
+    });
   });
 
   it("get_rosters resolves player names", async () => {

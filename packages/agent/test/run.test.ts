@@ -43,6 +43,8 @@ const text = (t: string) => ({ type: "text", text: t, citations: null });
 function fake(script: Array<Msg | Error>) {
   const requests: Params[] = [];
   const snapshots: string[] = [];
+  /** Messages exactly as sent on request i (the loop keeps mutating one array, so never assert on requests[i].messages). */
+  const sent = (i: number) => JSON.parse(snapshots[i]!) as Params["messages"];
   let i = 0;
   const client: AgentClient = {
     beta: {
@@ -58,7 +60,7 @@ function fake(script: Array<Msg | Error>) {
       },
     },
   };
-  return { client, requests, snapshots };
+  return { client, requests, snapshots, sent };
 }
 
 const run = (client: AgentClient, extra: Partial<Parameters<typeof runAgent>[0]> = {}) =>
@@ -76,7 +78,7 @@ describe("runAgent", () => {
     expect(r.turns).toBe(2);
     expect(r.toolCalls.map((c) => c.name)).toEqual(["get_league", "get_rosters"]);
     expect(r.toolOutputs.every((o) => o.ok)).toBe(true);
-    const second = f.requests[1]!.messages;
+    const second = f.sent(1);
     expect(second).toHaveLength(3); // user, assistant, ONE user message with both results
     const last = second[2]!;
     expect(last.role).toBe("user");
@@ -86,21 +88,24 @@ describe("runAgent", () => {
       ["tool_result", "t2"],
     ]);
     expect(events.map((e) => e.type)).toEqual(["tool_call", "tool_call", "tool_result", "tool_result", "final"]);
-    const first = f.requests[0]!.messages[0]!.content as string;
+    const first = f.sent(0)[0]!.content as string;
     expect(first).toBe(`League: ${LEAGUE} · Sport: nba · Season: 2026 · Week: 10 · Your roster_id: 3\n\nWho should I start?`);
   });
 
   it("appends assistant content unchanged", async () => {
     const content = [
       { type: "thinking", thinking: "", signature: "sig-abc123" },
+      { type: "redacted_thinking", data: "opaque-redacted-data" },
+      { type: "fallback", from: { model: "claude-opus-5-5" }, to: { model: "claude-sonnet-5-5" }, trigger: { type: "refusal", category: null } },
       text("Let me look."),
       toolUse("t1", "get_league", { league_id: LEAGUE }),
     ];
+    const before = structuredClone(content);
     const f = fake([msg(content, "tool_use"), msg([text("Done.")], "end_turn")]);
     await run(f.client);
-    const assistant = f.requests[1]!.messages[1]!;
+    const assistant = f.sent(1)[1]!;
     expect(assistant.role).toBe("assistant");
-    expect(assistant.content).toEqual(content);
+    expect(assistant.content).toEqual(before);
   });
 
   it("tool failure sent with is_error", async () => {
@@ -110,7 +115,7 @@ describe("runAgent", () => {
     ]);
     const r = await run(f.client);
     expect(r.toolCalls.map((c) => c.ok)).toEqual([false, false]);
-    const blocks = f.requests[1]!.messages[2]!.content as Anthropic.Beta.BetaToolResultBlockParam[];
+    const blocks = f.sent(1)[2]!.content as Anthropic.Beta.BetaToolResultBlockParam[];
     expect(blocks.every((b) => b.is_error === true)).toBe(true);
     expect(JSON.parse(blocks[1]!.content as string)).toEqual({ ok: false, reason: "unknown tool" });
   });
@@ -123,6 +128,10 @@ describe("runAgent", () => {
     expect(r.turns).toBe(2);
     expect(r.stopReason).toBe("max_turns");
     expect(f.requests).toHaveLength(2);
+    // The tool calls on the last allowed turn are not executed or recorded.
+    expect(r.toolCalls).toHaveLength(1);
+    expect(r.toolOutputs).toHaveLength(1);
+    expect(events.filter((e) => e.type === "tool_call")).toHaveLength(1);
     expect(events.at(-1)).toMatchObject({ type: "error", kind: "max_turns" });
   });
 
@@ -171,12 +180,12 @@ describe("runAgent", () => {
     for (const req of f.requests) {
       expect(String(req.system)).not.toContain(outText.slice(0, 40));
       // Tool output text appears only inside tool_result blocks.
-      for (const m of req.messages) {
+      for (const m of f.sent(f.requests.indexOf(req))) {
         if (m.role === "user" && typeof m.content === "string") expect(m.content).not.toContain(outText.slice(0, 40));
         if (m.role === "assistant") expect(JSON.stringify(m.content)).not.toContain(outText.slice(0, 40));
       }
     }
-    const results = f.requests[1]!.messages[2]!.content as Anthropic.Beta.BetaToolResultBlockParam[];
+    const results = f.sent(1)[2]!.content as Anthropic.Beta.BetaToolResultBlockParam[];
     expect(results[0]!.content).toBe(outText);
   });
 
@@ -189,11 +198,12 @@ describe("runAgent", () => {
 
     const f = fake([
       msg([toolUse("t1", "get_league", { league_id: LEAGUE })], "tool_use", {
+        model: "claude-opus-5-5",
         usage: usage({ input_tokens: 100, output_tokens: 50, cache_creation_input_tokens: 400 }),
       }),
       msg([text("ok")], "end_turn", {
         model: "claude-opus-5-5",
-        usage: usage({ input_tokens: 20, output_tokens: 30, cache_read_input_tokens: 400, iterations: [{ type: "fallback_message" }] as never }),
+        usage: usage({ input_tokens: 20, output_tokens: 30, cache_read_input_tokens: 400, iterations: [{ type: "fallback_message", model: "claude-opus-5-5", input_tokens: 20, output_tokens: 30, cache_read_input_tokens: 400, cache_creation_input_tokens: 0 }] as never }),
       }),
     ]);
     const r = await run(f.client, { model: "opus" });
@@ -204,6 +214,107 @@ describe("runAgent", () => {
   });
 });
 
+describe("runAgent edge paths", () => {
+  const league = () => toolUse("t1", "get_league", { league_id: LEAGUE });
+
+  it("refusal on turn 2 keeps the turn-1 tool calls", async () => {
+    const f = fake([msg([league()], "tool_use"), msg([], "refusal")]);
+    const r = await run(f.client);
+    expect(r.stopReason).toBe("refusal");
+    expect(r.toolCalls.map((c) => c.name)).toEqual(["get_league"]);
+    expect(r.toolOutputs).toHaveLength(1);
+    expect(r.turns).toBe(2);
+    expect(r.usage.input).toBe(20);
+  });
+
+  it("API error on turn 2 keeps the turn-1 tool calls and usage", async () => {
+    const err = new Anthropic.RateLimitError(429, { error: { message: "slow" } }, "slow", new Headers());
+    const f = fake([msg([league()], "tool_use"), err]);
+    const events: AgentEvent[] = [];
+    const r = await run(f.client, { onEvent: (e) => events.push(e) });
+    expect(r.toolCalls.map((c) => c.name)).toEqual(["get_league"]);
+    expect(r.turns).toBe(1);
+    expect(r.usage.input).toBe(10);
+    expect(r.answer).toBe("");
+    expect(events.at(-1)).toMatchObject({ type: "error", kind: "api" });
+  });
+
+  it("max_tokens returns the partial text with an error event", async () => {
+    const f = fake([msg([text("Partial ans")], "max_tokens")]);
+    const events: AgentEvent[] = [];
+    const r = await run(f.client, { onEvent: (e) => events.push(e) });
+    expect(r.answer).toBe("Partial ans");
+    expect(r.stopReason).toBe("max_tokens");
+    expect(events).toEqual([{ type: "error", kind: "api", message: "The response was cut off (max_tokens)." }]);
+  });
+
+  it("pause_turn appends the assistant turn and resends", async () => {
+    const paused = [text("Working...")];
+    const f = fake([msg(paused, "pause_turn"), msg([text("Done.")], "end_turn")]);
+    const r = await run(f.client);
+    expect(r.answer).toBe("Done.");
+    expect(r.turns).toBe(2);
+    expect(r.toolCalls).toHaveLength(0);
+    const second = f.sent(1);
+    expect(second).toHaveLength(2);
+    expect(second[1]).toEqual({ role: "assistant", content: paused });
+  });
+
+  it("unknown stop reason ends with an api error event and keeps the text", async () => {
+    const f = fake([msg([text("hm")], "something_new")]);
+    const events: AgentEvent[] = [];
+    const r = await run(f.client, { onEvent: (e) => events.push(e) });
+    expect(r.stopReason).toBe("something_new");
+    expect(r.answer).toBe("hm");
+    expect(events).toEqual([{ type: "error", kind: "api", message: "Unexpected stop_reason: something_new" }]);
+  });
+
+  it("prices each usage iteration at its own model", async () => {
+    const it = (model: string | null, type: string, i: number, o: number, cr = 0, cw = 0) => ({
+      type,
+      model,
+      input_tokens: i,
+      output_tokens: o,
+      cache_read_input_tokens: cr,
+      cache_creation_input_tokens: cw,
+      cache_creation: null,
+    });
+    const f = fake([
+      msg([text("ok")], "end_turn", {
+        model: "claude-sonnet-5-5",
+        // top-level usage covers only the serving attempt; the declined opus attempt is in iterations
+        usage: usage({
+          input_tokens: 1000,
+          output_tokens: 100,
+          iterations: [it("claude-opus-5-5", "message", 5000, 10, 0, 2000), it("claude-sonnet-5-5", "fallback_message", 1000, 100, 2000)] as never,
+        }),
+      }),
+    ]);
+    const r = await run(f.client, { model: "opus" });
+    expect(r.usage).toEqual({ input: 6000, output: 110, cacheRead: 2000, cacheWrite: 2000 });
+    const expected =
+      costUsd("opus", { input: 5000, output: 10, cacheRead: 0, cacheWrite: 2000 }) +
+      costUsd("sonnet", { input: 1000, output: 100, cacheRead: 2000, cacheWrite: 0 });
+    expect(r.costUsd).toBeCloseTo(expected, 12);
+    expect(r.costApprox).toBe(false);
+    expect(r.fallbackRan).toBe(true);
+    expect(r.servedBy).toBe("claude-sonnet-5-5");
+  });
+
+  it("flags costApprox when an iteration's model is not one of ours", async () => {
+    const f = fake([
+      msg([text("ok")], "end_turn", {
+        usage: usage({
+          iterations: [{ type: "message", model: "claude-mystery-9", input_tokens: 1_000_000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }] as never,
+        }),
+      }),
+    ]);
+    const r = await run(f.client, { model: "sonnet" });
+    expect(r.costApprox).toBe(true);
+    expect(r.costUsd).toBeCloseTo(2, 10); // requested model's input price
+  });
+});
+
 describe("runAgent API errors", () => {
   const h = new Headers();
   const cases: Array<[string, Error, string]> = [
@@ -211,6 +322,9 @@ describe("runAgent API errors", () => {
     ["auth", new Anthropic.AuthenticationError(401, { error: { message: "bad key" } }, "bad key", h), "api"],
     ["credit", new Anthropic.BadRequestError(400, { error: { message: "Your credit balance is too low" } }, "Your credit balance is too low", h), "credit"],
     ["other bad request", new Anthropic.BadRequestError(400, { error: { message: "nope" } }, "nope", h), "api"],
+    ["enforced spend limit", new Anthropic.EnforcedSpendLimitReachedError(429, { error: { message: "monthly cap" } }, "monthly cap", h), "credit"],
+    ["contract spend limit", new Anthropic.ContractSpendLimitReachedError(429, { error: { message: "contract cap" } }, "contract cap", h), "credit"],
+    ["payment required", new Anthropic.PaymentRequiredError(402, { error: { message: "billing" } }, "billing", h), "credit"],
     ["server", new Anthropic.InternalServerError(500, { error: { message: "boom" } }, "boom", h), "api"],
   ];
   for (const [name, err, kind] of cases) {

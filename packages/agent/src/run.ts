@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { executeTool, toAnthropicTools, TOOLS, type ToolContext, type ToolOutput } from "tools";
-import { costUsd, MODELS, type ModelKey, type Usage } from "./models.js";
+import { costUsd, MODELS, modelKeyFor, type ModelKey, type Usage } from "./models.js";
 import { SYSTEM_PROMPT } from "./prompt.js";
 
 type BetaMessage = Anthropic.Beta.BetaMessage;
@@ -23,6 +23,8 @@ export interface RunResult {
   toolOutputs: ToolOutput[];
   usage: Usage;
   costUsd: number;
+  /** True when some usage was priced at the requested model's rates because its served model is not one of ours. */
+  costApprox: boolean;
   latencyMs: number;
   turns: number;
   stopReason: string;
@@ -92,6 +94,8 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
   let stopReason = "";
   let servedBy: string = MODELS[model];
   let fallbackRan = false;
+  let costTotal = 0;
+  let costApprox = false;
   let turns = 0;
 
   const finish = (): RunResult => ({
@@ -99,7 +103,8 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
     toolCalls,
     toolOutputs,
     usage,
-    costUsd: costUsd(model, usage),
+    costUsd: costTotal,
+    costApprox,
     latencyMs: Date.now() - started,
     turns,
     stopReason,
@@ -117,6 +122,15 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
     try {
       response = await client.beta.messages.create(buildRequest(opts, messages));
     } catch (e) {
+      // Spend caps and billing errors first: the two spend-limit classes are RateLimitError subclasses
+      // (a 429 enforced_spend_limit_reached is the monthly cap, not a rate limit), so they must precede any generic check.
+      if (
+        e instanceof Anthropic.EnforcedSpendLimitReachedError ||
+        e instanceof Anthropic.ContractSpendLimitReachedError ||
+        e instanceof Anthropic.PaymentRequiredError
+      ) {
+        return fail("credit", e.message, "credit");
+      }
       if (e instanceof Anthropic.BadRequestError && e.message.includes("credit balance")) {
         return fail("credit", e.message, "credit");
       }
@@ -127,10 +141,40 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
       throw e; // a bug, not an API failure
     }
     turns++;
-    usage.input += response.usage.input_tokens;
-    usage.output += response.usage.output_tokens;
-    usage.cacheRead += response.usage.cache_read_input_tokens ?? 0;
-    usage.cacheWrite += response.usage.cache_creation_input_tokens ?? 0;
+    // Top-level usage covers only the attempt that produced the returned message. When
+    // usage.iterations is present, sum the iterations, each priced at its own model.
+    const iterations = response.usage.iterations;
+    const parts: Array<{ model: string | null | undefined; u: Usage }> =
+      iterations && iterations.length > 0
+        ? iterations.map((i) => ({
+            model: "model" in i ? i.model : undefined, // compaction iterations carry no model
+            u: {
+              input: i.input_tokens,
+              output: i.output_tokens,
+              cacheRead: i.cache_read_input_tokens ?? 0,
+              cacheWrite: i.cache_creation_input_tokens ?? 0,
+            },
+          }))
+        : [
+            {
+              model: response.model,
+              u: {
+                input: response.usage.input_tokens,
+                output: response.usage.output_tokens,
+                cacheRead: response.usage.cache_read_input_tokens ?? 0,
+                cacheWrite: response.usage.cache_creation_input_tokens ?? 0,
+              },
+            },
+          ];
+    for (const { model: m, u } of parts) {
+      usage.input += u.input;
+      usage.output += u.output;
+      usage.cacheRead += u.cacheRead;
+      usage.cacheWrite += u.cacheWrite;
+      const key = modelKeyFor(m);
+      if (!key) costApprox = true;
+      costTotal += costUsd(key ?? model, u);
+    }
     servedBy = response.model;
     if ((response.usage.iterations ?? []).some((i) => i.type === "fallback_message")) fallbackRan = true;
     stopReason = response.stop_reason ?? "";
@@ -159,6 +203,9 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
       answer = textOf(response);
       return fail("api", `Unexpected stop_reason: ${response.stop_reason}`, response.stop_reason ?? "unknown");
     }
+
+    // On the last allowed turn there is no next request to use the results, so don't run the tools.
+    if (turns >= maxTurns) break;
 
     const results = await Promise.all(
       uses.map(async (u) => {
