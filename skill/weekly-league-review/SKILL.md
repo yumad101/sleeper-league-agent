@@ -16,8 +16,8 @@ Run this with the `sleeper` MCP server connected (tools: find_user, list_user_le
 
 ## Steps
 
-1. Identify the league. If you have no league_id, ask for the Sleeper username, call `find_user`, then `list_user_leagues`, and confirm which league. Call `get_league` for the scoring settings, current season and week.
-2. Call `get_rosters` and find the manager's roster (match by their user_id/owner).
+1. Identify the league. If you have no league_id, ask for the Sleeper username, call `find_user`, then `list_user_leagues`, and confirm which league. Call `get_league` for the scoring settings and the current week (`current_week`). Use that week for `get_matchup` and `get_week_projections`; never guess it.
+2. Call `get_rosters`. If you don't know which team is the manager's, ask for their Sleeper username or team name, then resolve it with `find_user` (match its user_id to the roster owner) or by matching the team name in `get_rosters`.
 3. Call `get_matchup` for the current week: who the manager plays and the current scores.
 4. Call `player_recent_points` for each starter to see how they have been scoring lately.
 5. Call `get_week_projections` for this week's projected points for the starters and the opponent.

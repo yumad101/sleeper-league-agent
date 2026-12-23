@@ -163,4 +163,10 @@ describe("tools", () => {
       expect(r).toEqual({ ok: false, reason: "unexpected error" });
     });
   });
+
+  it("get_league returns the current week from context", async () => {
+    const r = await executeTool("get_league", { league_id: LEAGUE }, { ...ctx, week: 10 });
+    expect(r.ok && (r.data as { current_week: number }).current_week).toBe(10);
+  });
+
 });

@@ -24,6 +24,12 @@ Environment variables:
 - `SLEEPER_SPORT`: `nba` (default) or `nfl`.
 - `SLEEPER_FIXTURES`: path to a fixture directory (for example `fixtures/nba-2026`). When set, the server reads fixtures instead of the live Sleeper API.
 
+Try it against the bundled fixtures:
+
+```sh
+claude mcp add sleeper -e SLEEPER_FIXTURES=/abs/path/fixtures/nba-2026 -- node /abs/path/packages/mcp-server/dist/index.js
+```
+
 Season and week come from Sleeper's state endpoint at startup.
 
 Claude Desktop (`claude_desktop_config.json`):

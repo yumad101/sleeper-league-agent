@@ -8,7 +8,7 @@ const SETTING_KEYS = ["num_teams", "leg", "playoff_teams", "playoff_week_start",
 export const getLeagueTool = defineTool({
   name: "get_league",
   description:
-    "Returns a league's name, status, roster positions, scoring settings and key settings such as playoff start week. Use it to learn how points are scored before judging players.",
+    "Returns a league's name, status, the current week (current_week), roster positions, scoring settings and key settings such as playoff start week. Use it to learn how points are scored before judging players.",
   input: z.object({ league_id: z.string().describe("The Sleeper league_id.") }),
   async run({ league_id }, ctx) {
     const l = asObject<import("sleeper").League>(await getLeague(ctx.src, league_id), "league");
@@ -19,6 +19,7 @@ export const getLeagueTool = defineTool({
       name: l.name,
       sport: l.sport,
       season: l.season,
+      current_week: ctx.week,
       status: l.status,
       total_rosters: l.total_rosters,
       roster_positions: l.roster_positions,
