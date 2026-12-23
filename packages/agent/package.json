@@ -1,0 +1,23 @@
+{
+  "name": "agent",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "smoke": "tsx scripts/smoke.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "tsx": "^4.23.16"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "sleeper": "workspace:*",
+    "tools": "workspace:*"
+  }
+}
