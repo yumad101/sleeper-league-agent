@@ -25,14 +25,15 @@ export const getWeekProjections = defineTool({
     const ids = player_ids.slice(0, 15);
     return ok(
       ids.map((id) => {
-        const mine = rows.filter((r) => r.player_id === id);
+        const all = rows.filter((r) => r.player_id === id);
+        const mine = all.filter((r) => (r.stats?.gp ?? 0) > 0);
         const total = mine.reduce((s, r) => s + fantasyPoints(r.stats, league.scoring_settings), 0);
         return {
           player_id: id,
           full_name: playerView(players, id).full_name,
           week: Math.round(week),
           games: mine.length,
-          projected_points: mine.length ? round2(total) : null,
+          projected_points: all.length ? round2(total) : null,
         };
       }),
     );

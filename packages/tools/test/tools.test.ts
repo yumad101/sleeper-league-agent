@@ -108,4 +108,46 @@ describe("tools", () => {
     const t = await executeTool("get_league", { league_id: LEAGUE }, { ...ctx, src: timeoutSrc });
     expect(t).toEqual({ ok: false, reason: "sleeper timed out" });
   });
+
+  describe("fix 5b", () => {
+    const stubSrc = (rows: unknown[]): SleeperSource => ({
+      async get<T>(path: string): Promise<T> {
+        if (path.startsWith("projections/")) return rows as T;
+        return ctx.src.get<T>(path);
+      },
+    });
+    const row = (player_id: string, stats: Record<string, number>) => ({ player_id, date: "2026-12-21", week: 10, stats });
+
+    it("get_week_projections counts only played rows", async () => {
+      const src = stubSrc([row("1648", { gp: 1, pts: 20 }), row("1648", {}), row("1830", {})]);
+      const r = await executeTool("get_week_projections", { league_id: LEAGUE, player_ids: ["1648", "1830"], week: 10 }, { ...ctx, src });
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      const [a, b] = r.data as any[];
+      expect(a.games).toBe(1);
+      expect(b.games).toBe(0);
+      expect(b.projected_points).toBe(0);
+    });
+
+    it("list_free_agents has no zero-game entries", async () => {
+      const rostered = new Set((readFix(`league__${LEAGUE}__rosters.json`) as any[]).flatMap((r) => r.players));
+      const players = readFix("players__nba.json");
+      const free = Object.keys(players).filter((id) => !rostered.has(id)).slice(0, 2) as [string, string];
+      const src = stubSrc([row(free[0], { gp: 1, pts: 10 }), row(free[0], {}), row(free[1], {})]);
+      const r = await executeTool("list_free_agents", { league_id: LEAGUE, position: null, limit: 25 }, { ...ctx, src });
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      const fa = r.data as any[];
+      expect(fa.map((p) => p.player_id)).toEqual([free[0]]);
+      expect(fa[0].games).toBe(1);
+      const real = await executeTool("list_free_agents", { league_id: LEAGUE, position: null, limit: 25 }, ctx);
+      for (const p of (real as any).data) expect(p.games).toBeGreaterThan(0);
+    });
+
+    it("unexpected errors give a generic reason", async () => {
+      const src: SleeperSource = { get: async () => { throw new SyntaxError("Unexpected token <secret> in JSON"); } };
+      const r = await executeTool("get_league", { league_id: LEAGUE }, { ...ctx, src });
+      expect(r).toEqual({ ok: false, reason: "unexpected error" });
+    });
+  });
 });

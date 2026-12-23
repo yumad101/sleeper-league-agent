@@ -36,9 +36,7 @@ export function reasonFor(e: unknown): string {
         return e.status ? `sleeper returned HTTP ${e.status}` : "sleeper returned an error";
     }
   }
-  const msg = e instanceof Error ? e.message : String(e);
-  const first = msg.split("\n")[0] ?? "";
-  return `unexpected error: ${first.slice(0, 120)}`;
+  return "unexpected error";
 }
 
 /** Builds a ToolDef whose run() never throws: any error becomes { ok: false, reason }. */

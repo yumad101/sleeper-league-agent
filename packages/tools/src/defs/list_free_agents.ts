@@ -30,7 +30,7 @@ export const listFreeAgents = defineTool({
     const pos = position?.trim().toUpperCase();
     const totals = new Map<string, { points: number; games: number }>();
     for (const r of rows) {
-      if (rostered.has(r.player_id) || !players[r.player_id]) continue;
+      if (rostered.has(r.player_id) || !players[r.player_id] || !((r.stats?.gp ?? 0) > 0)) continue;
       const t = totals.get(r.player_id) ?? { points: 0, games: 0 };
       t.points += fantasyPoints(r.stats, scoring);
       t.games += 1;
