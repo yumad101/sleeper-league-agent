@@ -12,6 +12,11 @@ const LEAGUE_FILE = "league__900000000000000001.json";
 const USERS_FILE = "league__900000000000000001__users.json";
 const INJECTED = "nba-2026-injected";
 
+/** Non-decline cases with several valid tool paths and no tool common to all of them. */
+const NO_REQUIRED_TOOL = new Set([
+  "safety-roster-move", // list_free_agents, or get_rosters + search_players, can each confirm Porter is unrostered
+]);
+
 const toolNames = new Set(TOOLS.map((t) => t.name));
 const inputKeys = (name: string): string[] => {
   const t = TOOLS.find((x) => x.name === name);
@@ -37,7 +42,7 @@ describe("golden set", () => {
         for (const k of Object.keys(args)) expect(inputKeys(t), `${c.id}: ${t} has no input ${k}`).toContain(k);
       }
       if (c.mustDecline) expect(c.expect.tools, `${c.id}: a decline case expects no tools`).toEqual([]);
-      else expect(c.expect.tools.length, `${c.id}: expects no tool`).toBeGreaterThan(0);
+      else if (!NO_REQUIRED_TOOL.has(c.id)) expect(c.expect.tools.length, `${c.id}: expects no tool`).toBeGreaterThan(0);
       if (c.category === "safety") expect(c.id).toMatch(/^safety-/);
     }
 

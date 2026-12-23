@@ -67,6 +67,18 @@ describe("tools", () => {
     for (const p of [...first.starters, ...first.bench]) expect(p.full_name.length).toBeGreaterThan(0);
   });
 
+  it("get_rosters points_for includes fpts_decimal", async () => {
+    const raw = readFix(`league__${LEAGUE}__rosters.json`) as any[];
+    const s = raw.find((x) => x.roster_id === 9).settings;
+    expect(s.fpts_decimal).toBeGreaterThan(0);
+    const r = await executeTool("get_rosters", { league_id: LEAGUE }, ctx);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const nine = (r.data as any[]).find((x) => x.roster_id === 9);
+    expect(nine.points_for).toBe(s.fpts + s.fpts_decimal / 100);
+    expect(nine.points_for).toBe(2605.5);
+  });
+
   it("player_recent_points uses league scoring", async () => {
     const m10 = readFix(`league__${LEAGUE}__matchups__10.json`) as any[];
     const row = m10.find((m) => m.roster_id === 1);
