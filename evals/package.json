@@ -1,0 +1,21 @@
+{
+  "name": "evals",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "make-injected-fixtures": "tsx scripts/make-injected-fixtures.ts",
+    "inspect": "tsx scripts/inspect.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "tsx": "^4.23.16"
+  },
+  "dependencies": {
+    "sleeper": "workspace:*",
+    "tools": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}
