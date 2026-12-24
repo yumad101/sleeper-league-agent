@@ -265,6 +265,8 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
       } catch (e) {
         if (e instanceof JudgeSchemaError) {
           // The judge's schema enforcement failed: retry once like a transient error, then end the run as judge_error.
+          // The failed judge call was billed, and it is in no recorded case, so it counts as extra spend.
+          charge(e.cost, true);
           if (tries === 1) return stop("judge_error", r.costUsd, `Judge failed schema enforcement twice: ${e.message}`);
           if (!tryReserveRetry(r.costUsd)) return skipped(r);
           if (await sleepThenAborted()) return stop("interrupted", r.costUsd);
@@ -380,7 +382,7 @@ export function parseCli(argv: string[]): { opts: Omit<EvalOpts, "cases">; subse
     return v;
   };
   const models = need(values.models, "models").split(",").map((m) => m.trim());
-  for (const m of models) if (!(m in MODELS)) throw new Error(`Unknown model "${m}" (use ${Object.keys(MODELS).join(", ")}).`);
+  for (const m of models) if (!Object.hasOwn(MODELS, m)) throw new Error(`Unknown model "${m}" (use ${Object.keys(MODELS).join(", ")}).`);
   const num = (v: string, name: string, int = false): number => {
     const n = Number(v);
     if (!Number.isFinite(n) || n <= 0 || (int && !Number.isInteger(n))) throw new Error(`--${name} must be a positive ${int ? "integer" : "number"}, got "${v}".`);

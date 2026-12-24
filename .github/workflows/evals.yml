@@ -1,6 +1,8 @@
 name: evals
 on:
   pull_request:
+    # ready_for_review: a draft PR marked ready runs the gate (drafts are skipped below).
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "packages/**"
       - "evals/**"
@@ -39,7 +41,9 @@ jobs:
         if: env.HAS_KEY == 'true'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: pnpm eval -- --models "$DEMO_MODEL" --subset ci --budget 0.50 --label ci --out "$GITHUB_WORKSPACE/evals/results/ci-run.json"
+        run: |
+          rm -f "$GITHUB_WORKSPACE/evals/results/ci-run.json"
+          pnpm eval -- --models "$DEMO_MODEL" --subset ci --budget 0.50 --label ci --out "$GITHUB_WORKSPACE/evals/results/ci-run.json"
       - name: Gate against baseline
         if: env.HAS_KEY == 'true'
         run: pnpm --filter evals exec tsx scripts/ci-gate.ts "$GITHUB_WORKSPACE/evals/results/ci-run.json"

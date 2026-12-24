@@ -11,7 +11,7 @@ const argv = process.argv.slice(2).filter((a) => a !== "--");
 // --model haiku|sonnet|opus (default haiku); everything else is the question.
 const mi = argv.indexOf("--model");
 const modelArg = mi >= 0 ? argv.splice(mi, 2)[1] : "haiku";
-if (!modelArg || !(modelArg in MODELS)) throw new Error(`--model must be one of ${Object.keys(MODELS).join(", ")}`);
+if (!modelArg || !Object.hasOwn(MODELS, modelArg)) throw new Error(`--model must be one of ${Object.keys(MODELS).join(", ")}`);
 const model = modelArg as ModelKey;
 const arg = argv.join(" ");
 // The second default question pushes the model to call search_players with null fields (a nullable strict schema).

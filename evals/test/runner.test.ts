@@ -232,6 +232,23 @@ describe("transient errors", () => {
     expect(rep.summary.stoppedReason).toBeFalsy();
   });
 
+  it("a judge schema_enforcement_failed call's cost counts toward spend", async () => {
+    // 1M sonnet input tokens at $2/MTok: $2 per failed judge call.
+    const billedFail = (): never => ({ content: [], stop_reason: "schema_enforcement_failed", model: "claude-sonnet-5-6", usage: { input_tokens: 1_000_000, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, iterations: null } }) as never;
+    let judgeCalls = 0;
+    const good = judgeWith();
+    const once: JudgeClient = { beta: { messages: { create: async (p) => (++judgeCalls === 1 ? billedFail() : good.beta.messages.create(p)) } } };
+    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), { agentClient: agent, judgeClient: once, runAgent: async () => ok() }))[0]!;
+    expect(rep.cases[0]!.status).toBe("ok");
+    expect(rep.summary.totalCostUsd).toBeCloseTo(2.01, 6);
+    const twice: JudgeClient = { beta: { messages: { create: async () => billedFail() } } };
+    const rep2 = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), { agentClient: agent, judgeClient: twice, runAgent: async () => ok() }))[0]!;
+    expect(rep2.summary.stoppedReason).toBe("judge_error");
+    expect(rep2.cases).toHaveLength(0);
+    // The run's spend (both failed judge calls plus the agent run) is real even though no case was recorded.
+    expect(rep2.summary.totalCostUsd).toBeCloseTo(4.01, 6);
+  });
+
   it("a judge schema_enforcement_failed stop twice ends the run with judge_error", async () => {
     const out = dir();
     let judgeCalls = 0;

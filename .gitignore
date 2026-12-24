@@ -4,3 +4,4 @@ node_modules
 fixtures/raw/
 .superpowers/
 dist/
+evals/results/ci-run.json
