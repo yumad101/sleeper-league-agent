@@ -146,37 +146,45 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
     }
   }
 
-  /**
-   * Before a retry (agent or judge): wait for headroom for one more estimate, like a fresh case. Returns a
-   * release function, or null when the retry must be skipped (aborted, stopped, or no room with nothing else to wait for).
-   */
-  async function reserveRetry(model: ModelKey): Promise<(() => void) | null> {
-    const est = estimate(model);
-    for (;;) {
-      if (stopped || opts.signal?.aborted) return null;
-      if (spent + reserved + est <= budget) {
-        reserved += est;
-        return () => void (reserved -= est);
-      }
-      if (inFlight <= 1) return null; // only this case is running; nothing will free budget
-      await new Promise<void>((res) => waiters.push(res));
-    }
-  }
-
-  /** Waits retryDelayMs after reserving; returns false when the retry was skipped. */
-  async function retryGate(model: ModelKey): Promise<(() => void) | null> {
-    const release = await reserveRetry(model);
-    if (!release) return null;
+  /** Waits retryDelayMs, then reports whether an abort arrived meanwhile. */
+  const sleepThenAborted = async (): Promise<boolean> => {
     if (retryDelayMs > 0) await new Promise((res) => setTimeout(res, retryDelayMs));
-    if (opts.signal?.aborted) {
-      release();
-      return null;
+    return opts.signal?.aborted === true;
+  };
+
+  async function runCase(model: ModelKey, trial: number, c: GoldenCase, releaseOwn: () => void): Promise<Outcome> {
+    const res: { held: number | null } = { held: null }; // the retry's reservation, kept until the case ends
+    try {
+      return await runCaseBody(model, trial, c, releaseOwn, res);
+    } finally {
+      if (res.held !== null) reserved -= res.held;
     }
-    return release;
   }
 
-  async function runCase(model: ModelKey, trial: number, c: GoldenCase): Promise<Outcome> {
+  async function runCaseBody(
+    model: ModelKey,
+    trial: number,
+    c: GoldenCase,
+    releaseOwn: () => void,
+    res: { held: number | null },
+  ): Promise<Outcome> {
     let spend = 0;
+    /**
+     * Never waits. The case's own reservation is dropped first (its first attempt is already charged), then one
+     * more estimate is reserved if it fits right now. `pending` is cost not yet in `spent` (the agent run, on the judge side).
+     */
+    const tryReserveRetry = (pending: number): boolean => {
+      releaseOwn();
+      if (res.held !== null) {
+        reserved -= res.held;
+        res.held = null;
+      }
+      const est = estimate(model);
+      if (spent + pending + reserved + est > budget) return false;
+      reserved += est;
+      res.held = est;
+      return true;
+    };
     const charge = (amount: number, wasted: boolean): void => {
       spent += amount;
       spend += amount;
@@ -220,17 +228,18 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
       judgeInputTruncated: false,
     });
 
+    const skipped = (r: RunResult): Outcome =>
+      opts.signal?.aborted
+        ? stop("interrupted", r.costUsd)
+        : record("error", r, failedJudge("retry skipped: budget"), "retry skipped: budget");
+
     // ---- agent: a transient failure is retried once; anything deterministic is graded as it stands
     let run = await agentOnce(model, c);
     if (run.kind === "transient") {
       charge(run.r.costUsd, true);
-      const release = await retryGate(model);
-      if (!release) return stop(opts.signal?.aborted ? "interrupted" : "budget", 0);
-      try {
-        run = await agentOnce(model, c);
-      } finally {
-        release();
-      }
+      if (!tryReserveRetry(0)) return skipped(blankResult());
+      if (await sleepThenAborted()) return stop("interrupted", 0);
+      run = await agentOnce(model, c);
       if (run.kind === "transient") {
         charge(run.r.costUsd, true);
         return record("error", blankResult(), failedJudge(`API error: ${run.message}`), run.message);
@@ -238,33 +247,29 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
     }
     if (isFatal(run.kind)) return stop(run.kind, run.r.costUsd);
     const r = run.r;
-    if (run.kind === "api") {
-      // The agent could not answer (400, 404, 413...): a normal failure, counted in the rates.
-      return record("fail", r, failedJudge(`No answer (api: ${run.message}).`), run.message);
+    if (run.kind === "api" && r.stopReason === "api_error") {
+      // An HTTP error (400, 404, 413...): the agent could not answer. A normal failure, counted in the rates.
+      return record("fail", r, failedJudge(`API error: ${run.message}`), run.message);
     }
+    // Model-side events (max_tokens, unexpected stop_reason) fall through: grade whatever answer exists.
     if (!r.answer.trim()) {
       return record("ok", r, failedJudge(`No answer (${run.kind ? `${run.kind}: ${run.message}` : r.stopReason}).`));
     }
 
     // ---- judge: a transient failure retries the judge only; a deterministic one means the request is wrong
-    let release: (() => void) | null = null; // the retry's reservation, held while its attempt runs
-    try {
-      for (let tries = 0; ; tries++) {
-        try {
-          return record("ok", r, await gradeJudge(deps.judgeClient, c, r));
-        } catch (e) {
-          const kind = classifyApiError(e);
-          const message = e instanceof Error ? e.message : String(e);
-          if (isFatal(kind)) return stop(kind, r.costUsd);
-          if (kind === "api") return stop("judge_error", r.costUsd, `Judge request rejected: ${message}`);
-          if (kind !== "transient") throw e; // a bug
-          if (tries === 1) return record("error", r, failedJudge(`Judge API error: ${message}`), message);
-          release = await retryGate(model);
-          if (!release) return stop(opts.signal?.aborted ? "interrupted" : "budget", r.costUsd);
-        }
+    for (let tries = 0; ; tries++) {
+      try {
+        return record("ok", r, await gradeJudge(deps.judgeClient, c, r));
+      } catch (e) {
+        const kind = classifyApiError(e);
+        const message = e instanceof Error ? e.message : String(e);
+        if (isFatal(kind)) return stop(kind, r.costUsd);
+        if (kind === "api") return stop("judge_error", r.costUsd, `Judge request rejected: ${message}`);
+        if (kind !== "transient") throw e; // a bug
+        if (tries === 1) return record("error", r, failedJudge(`Judge API error: ${message}`), message);
+        if (!tryReserveRetry(r.costUsd)) return skipped(r);
+        if (await sleepThenAborted()) return stop("interrupted", r.costUsd);
       }
-    } finally {
-      release?.();
     }
   }
 
@@ -292,11 +297,18 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
         next++;
         reserved += est;
         inFlight++;
+        let own = true;
+        const releaseOwn = (): void => {
+          if (own) {
+            own = false;
+            reserved -= est;
+          }
+        };
         let out: Outcome;
         try {
-          out = await runCase(job.model, job.trial, job.c);
+          out = await runCase(job.model, job.trial, job.c, releaseOwn);
         } finally {
-          reserved -= est;
+          releaseOwn();
           inFlight--;
           wake();
         }

@@ -257,13 +257,13 @@ describe("transient errors", () => {
     expect(rep.summary.stoppedReason).toBeNull();
   });
 
-  it("does not retry when the retry would overshoot the budget (and records no case)", async () => {
+  it("does not retry when the retry would overshoot the budget: an error case, no wait", async () => {
     let n = 0;
     const runAgent = async (o: RunOpts) => (n++, errEvent(o, "transient", "transient")); // costs 0.05 per attempt
-    const rep = (await runEvals(base(dir(), { budget: 0.6, cases: [cases[0]!] }), D({ runAgent })))[0]!;
+    const rep = (await runEvals(base(dir(), { budget: 0.5, cases: [cases[0]!] }), D({ runAgent })))[0]!;
     expect(n).toBe(1);
-    expect(rep.cases).toHaveLength(0);
-    expect(rep.summary.stoppedReason).toBe("budget");
+    expect(rep.cases).toHaveLength(1);
+    expect(rep.cases[0]).toMatchObject({ status: "error", error: "retry skipped: budget" });
     expect(rep.summary.totalCostUsd).toBeCloseTo(0.05, 8);
   });
 
@@ -285,6 +285,74 @@ describe("transient errors", () => {
     const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!], signal: ac.signal }), D({ runAgent })))[0]!;
     expect(n).toBe(1);
     expect(rep.summary.stoppedReason).toBe("interrupted");
+  });
+});
+
+describe("retries never wait", () => {
+  const many = Array.from({ length: 8 }, (_, i) => caseOf({ id: `r${i}`, expect: { tools: [] } }));
+  /** Every case's first agent attempt is transient; costs are recorded so totals can be checked against real spend. */
+  const flaky = () => {
+    const charged = { total: 0 };
+    let calls = 0;
+    const runAgent = async (o: RunOpts): Promise<RunResult> => {
+      await new Promise((r) => setTimeout(r, 2));
+      charged.total += 0.05; // every attempt, failed or not, costs 0.05
+      return ++calls % 2 === 1 ? errEvent(o, "transient", "transient") : ok(0.05);
+    };
+    return { runAgent, charged };
+  };
+  for (const [conc, budget] of [[2, 1.0], [4, 2.0]] as const) {
+    it(`concurrency ${conc} / $${budget} with transient first attempts finishes and totals the real spend`, async () => {
+      const f = flaky();
+      const reports = await runEvals(base(dir(), { concurrency: conc, budget, cases: many }), D({ runAgent: f.runAgent }));
+      expect(reports[0]!.cases.length).toBeGreaterThan(0);
+      expect(reports[0]!.summary.totalCostUsd).toBeCloseTo(f.charged.total, 8);
+    }, 5000);
+  }
+
+  it("a skipped retry is an error case with reason 'retry skipped: budget'", async () => {
+    const runAgent = async (o: RunOpts) => errEvent(o, "transient", "transient");
+    const rep = (await runEvals(base(dir(), { concurrency: 1, budget: 0.5, cases: [cases[0]!] }), D({ runAgent })))[0]!;
+    expect(rep.cases[0]).toMatchObject({ status: "error", error: "retry skipped: budget" });
+  }, 5000);
+
+  it("judge-side: concurrent transient judge failures finish and total the real spend", async () => {
+    let judgeCalls = 0;
+    const good = judgeWith();
+    const judgeClient: JudgeClient = {
+      beta: { messages: { create: async (p) => { await new Promise((r) => setTimeout(r, 2)); if (++judgeCalls % 2 === 1) throw new Anthropic.InternalServerError(500, { error: { message: "x" } }, "x", h); return good.beta.messages.create(p); } } },
+    };
+    let agentCost = 0;
+    const runAgent = async (): Promise<RunResult> => ((agentCost += 0.3), ok(0.3));
+    for (const [conc, budget] of [[2, 1.0], [4, 2.0]] as const) {
+      judgeCalls = 0;
+      agentCost = 0;
+      const rep = (await runEvals(base(dir(), { concurrency: conc, budget, cases: many }), { agentClient: agent, judgeClient, runAgent }))[0]!;
+      expect(rep.cases.length).toBeGreaterThan(0);
+      expect(rep.summary.totalCostUsd).toBeCloseTo(agentCost, 8);
+    }
+  }, 5000);
+
+  it("model-side api events (max_tokens) are graded normally, not auto-failed", async () => {
+    let judged = 0;
+    const good = judgeWith();
+    const judgeClient: JudgeClient = { beta: { messages: { create: async (p) => (judged++, good.beta.messages.create(p)) } } };
+    const runAgent = async (o: RunOpts) => {
+      o.onEvent?.({ type: "error", kind: "api", message: "The response was cut off (max_tokens)." });
+      return resultOf({ answer: "partial answer", stopReason: "max_tokens", costUsd: 0.01 });
+    };
+    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), { agentClient: agent, judgeClient, runAgent }))[0]!;
+    expect(judged).toBe(1);
+    expect(rep.cases[0]).toMatchObject({ status: "ok", pass: true });
+  });
+
+  it("an empty answer after a model-side api event says no answer; a non-empty one never does", async () => {
+    const runAgent = async (o: RunOpts) => {
+      o.onEvent?.({ type: "error", kind: "api", message: "Unexpected stop_reason: x" });
+      return resultOf({ answer: "", stopReason: "x" });
+    };
+    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), D({ runAgent })))[0]!;
+    expect(rep.cases[0]!.judge.reason).toMatch(/No answer/);
   });
 });
 
@@ -387,19 +455,20 @@ describe("report", () => {
 
   it("renders latest.md with one row per label+model, newest first, agent-only $/task", () => {
     const out = dir();
-    const rep = (label: string, model: ModelKey, date: string, cs: CaseResult[], stop: EvalReport["summary"]["stoppedReason"]): EvalReport => ({
-      label, date, model, trials: 1, cases: cs, summary: summarize(cs, stop),
+    const rep = (label: string, model: ModelKey, date: string, cs: CaseResult[], stop: EvalReport["summary"]["stoppedReason"], msg?: string): EvalReport => ({
+      label, date, model, trials: 1, cases: cs, summary: summarize(cs, stop, 0, msg),
     });
     const write = (f: string, r: EvalReport) => import("node:fs").then((fs) => fs.writeFileSync(join(out, f), JSON.stringify(r)));
     return Promise.all([
       write("x.json", rep("base", "haiku", "2026-12-22", [mk("a", 0, 4000)], null)),
-      write("y.json", rep("base", "opus", "2026-12-23", [mk("a", 0, 4000, { fallbackRan: true }), mk("b", 0, 1, { status: "error", pass: false })], "budget")),
+      write("y.json", rep("base", "opus", "2026-12-23", [mk("a", 0, 4000, { fallbackRan: true }), mk("b", 0, 1, { status: "error", pass: false })], "judge_error", "judge request rejected")),
     ]).then(() => {
       const md = renderLatest(out);
       const rows = md.split("\n").filter((l) => l.startsWith("| ") && !l.includes("---") && !l.startsWith("| Model"));
       expect(rows).toHaveLength(2);
       expect(rows[0]).toContain("opus");
       expect(rows[0]).toContain("1 error");
+      expect(rows[0]).toContain("judge request rejected");
       expect(rows[0]).toContain("$0.100");
       expect(rows[1]).toContain("100.0%");
       expect(md).toContain("Fallback runs");

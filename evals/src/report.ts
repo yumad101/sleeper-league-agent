@@ -144,7 +144,7 @@ export function renderLatest(resultsDir: string): string {
     const graded = r.cases.filter((c) => c.status !== "error");
     const passed = graded.filter((c) => c.pass).length;
     const errs = s.errorCases ?? 0;
-    const partial = (errs ? `, ${errs} error${errs === 1 ? "" : "s"}` : "") + (s.stoppedReason ? ` (partial: ${s.stoppedReason})` : "");
+    const partial = (errs ? `, ${errs} error${errs === 1 ? "" : "s"}` : "") + (s.stoppedReason ? ` (partial: ${s.stoppedReason}${s.stoppedMessage ? `, ${s.stoppedMessage}` : ""})` : "");
     lines.push(
       `| ${r.model} | ${r.label} | ${r.date} | ${r.trials} | ${pct(s.passRate)} (${passed}/${graded.length})${partial} | ${secs(s.latencyP50Ms)} | ${secs(s.latencyP95Ms)} | ${usd(s.costPerTaskUsd)} | ${s.fallbackRuns} |`,
     );
