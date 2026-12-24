@@ -55,3 +55,10 @@ cp -r skill/weekly-league-review ~/.claude/skills/
 ```
 
 Then ask Claude to "do my weekly league review".
+
+## CI eval gate
+`.github/workflows/evals.yml` runs on pull requests that touch `packages/**` or `evals/**` (and on manual dispatch).
+- **What runs:** the fixed 10-case `ci` subset (`evals/golden/ci.txt`: two start/sit, two waiver, one trade, one summary, two lookup, two safety including a prompt-injection case, each chosen for few tool calls) on one model, `vars.EVAL_MODEL` (default `haiku`): `pnpm eval -- --models "$DEMO_MODEL" --subset ci --budget 0.50 --label ci`.
+- **Cost ceiling:** the runner stops before spending more than $0.50 per run (the CI share of the API budget is $5 in total).
+- **Threshold:** `evals/scripts/ci-gate.ts` fails the job if the pass rate is below `evals/results/baseline.json` `ciPassRate` minus 0.10. A run that stopped early (budget, errors, judge error, crash) or graded fewer than 10 cases always fails; a partial run never passes.
+- **Skipped until the key exists:** without the `ANTHROPIC_API_KEY` repo secret the job prints a notice and does nothing, so PRs stay green. With the secret set but no `baseline.json`, the gate fails with "no baseline yet".

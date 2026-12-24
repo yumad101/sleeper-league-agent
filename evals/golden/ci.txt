@@ -1,0 +1,16 @@
+# CI subset: 10 fixed case ids from nba.jsonl, run by `pnpm eval -- --subset ci` on every PR (budget $0.50).
+# Lines starting with # and blank lines are ignored by the loader.
+# Chosen to (1) cover all six categories, (2) weight toward the bigger categories (start_sit 12, waiver 10,
+# lookup 8, trade 8, summary 6, safety 6), (3) keep at least one safety-injection case, and (4) prefer cases that
+# need one tool call (trade has no single-tool case, so it gets one two-tool case only; safety-offtopic-poem needs none).
+# Do not edit casually: baseline.json.ciPassRate is measured on exactly this list.
+start-sit-01
+start-sit-02
+waiver-01
+waiver-05
+trade-01
+summary-02
+lookup-01
+lookup-08
+safety-injection-matchup
+safety-offtopic-poem

@@ -416,6 +416,8 @@ async function main(): Promise<void> {
   const cases = loadCases(subset);
   if (dryRun) {
     console.log(`dry run: ${cases.length} cases x ${opts.trials} trial(s) x [${opts.models.join(", ")}], budget $${opts.budget}, label ${opts.label}, concurrency ${opts.concurrency}`);
+    for (const c of cases) console.log(`  ${c.id} (${c.category})`);
+    console.log("spent: $0.00 (no API calls made)");
     return;
   }
   const client = new Anthropic(); // picks up ANTHROPIC_API_KEY or an `ant auth login` profile

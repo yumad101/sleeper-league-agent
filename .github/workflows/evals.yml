@@ -1,0 +1,47 @@
+name: evals
+on:
+  pull_request:
+    paths:
+      - "packages/**"
+      - "evals/**"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Mapped here because `secrets.*` cannot be used directly in a step `if`.
+      HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      DEMO_MODEL: ${{ vars.EVAL_MODEL || 'haiku' }}
+    steps:
+      - name: Skip notice (no API key)
+        if: env.HAS_KEY != 'true'
+        run: echo "::notice title=Evals skipped::ANTHROPIC_API_KEY is not set, so the CI eval gate did not run. Add the secret to enable it."
+      - uses: actions/checkout@v4
+        if: env.HAS_KEY == 'true'
+      - uses: pnpm/action-setup@v4
+        if: env.HAS_KEY == 'true'
+      - uses: actions/setup-node@v4
+        if: env.HAS_KEY == 'true'
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+        if: env.HAS_KEY == 'true'
+      - name: Run CI eval subset (budget $0.50)
+        if: env.HAS_KEY == 'true'
+        run: pnpm eval -- --models "$DEMO_MODEL" --subset ci --budget 0.50 --label ci
+      - name: Gate against baseline
+        if: env.HAS_KEY == 'true'
+        run: pnpm --filter evals exec tsx scripts/ci-gate.ts
+      - uses: actions/upload-artifact@v4
+        if: always() && env.HAS_KEY == 'true'
+        with:
+          name: eval-results
+          path: |
+            evals/results/*-ci-*.json
+            evals/results/latest.md
+          if-no-files-found: warn
