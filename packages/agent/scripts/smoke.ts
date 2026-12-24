@@ -1,13 +1,19 @@
-// Live smoke test (spends cents). Needs ANTHROPIC_API_KEY.
-// Usage: pnpm --filter agent smoke -- "Who should I start at C this week?"
+// Live smoke test (spends cents). Credentials come from the SDK (env key or an active `ant auth login` profile).
+// Usage: pnpm --filter agent smoke -- [--model haiku|sonnet|opus] "Who should I start at C this week?"
 import Anthropic from "@anthropic-ai/sdk";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFixtureSource } from "sleeper";
-import { runAgent } from "../src/index.js";
+import { MODELS, runAgent, type ModelKey } from "../src/index.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../../fixtures/nba-2026");
-const arg = process.argv.slice(2).filter((a) => a !== "--").join(" ");
+const argv = process.argv.slice(2).filter((a) => a !== "--");
+// --model haiku|sonnet|opus (default haiku); everything else is the question.
+const mi = argv.indexOf("--model");
+const modelArg = mi >= 0 ? argv.splice(mi, 2)[1] : "haiku";
+if (!modelArg || !(modelArg in MODELS)) throw new Error(`--model must be one of ${Object.keys(MODELS).join(", ")}`);
+const model = modelArg as ModelKey;
+const arg = argv.join(" ");
 // The second default question pushes the model to call search_players with null fields (a nullable strict schema).
 const questions = arg ? [arg] : ["Who should I start at C this week?", "Find me a center on the Lakers"];
 const client = new Anthropic();
@@ -16,7 +22,7 @@ for (const question of questions) {
   console.log(`\n=== ${question}`);
 const result = await runAgent({
   client,
-  model: "haiku",
+  model,
   question,
   rosterId: 1,
   ctx: { src: createFixtureSource(FIX), sport: "nba", season: "2026", week: 10, leagueId: "900000000000000001" },

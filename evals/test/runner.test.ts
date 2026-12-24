@@ -19,7 +19,7 @@ const judgeWith = (inputTokens = 0, onCall?: () => void): JudgeClient => ({
         return {
           content: [{ type: "text", text: JSON.stringify({ perRubric: [true, true], declined: false, reason: "ok" }), citations: null }],
           stop_reason: "end_turn",
-          model: "claude-sonnet-5-5",
+          model: "claude-sonnet-5-6",
           usage: { input_tokens: inputTokens, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, iterations: null },
         } as never;
       },
@@ -215,6 +215,32 @@ describe("transient errors", () => {
     const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), { agentClient: agent, judgeClient, runAgent: async () => (agentCalls++, ok()) }))[0]!;
     expect(agentCalls).toBe(1);
     expect(rep.cases[0]).toMatchObject({ status: "ok", pass: true });
+  });
+
+  const schemaFail = (): never => ({ content: [], stop_reason: "schema_enforcement_failed", model: "claude-sonnet-5-6", usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, iterations: null } }) as never;
+
+  it("a judge schema_enforcement_failed stop is retried once and then grades normally", async () => {
+    let judgeCalls = 0;
+    let agentCalls = 0;
+    const good = judgeWith();
+    const judgeClient: JudgeClient = { beta: { messages: { create: async (p) => (++judgeCalls === 1 ? schemaFail() : good.beta.messages.create(p)) } } };
+    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), { agentClient: agent, judgeClient, runAgent: async () => (agentCalls++, ok()) }))[0]!;
+    expect(judgeCalls).toBe(2);
+    expect(agentCalls).toBe(1);
+    expect(rep.cases[0]!.status).toBe("ok");
+    expect(rep.cases[0]!.pass).toBe(true);
+    expect(rep.summary.stoppedReason).toBeFalsy();
+  });
+
+  it("a judge schema_enforcement_failed stop twice ends the run with judge_error", async () => {
+    const out = dir();
+    let judgeCalls = 0;
+    const judgeClient: JudgeClient = { beta: { messages: { create: async () => (judgeCalls++, schemaFail()) } } };
+    const rep = (await runEvals(base(out, { budget: 50 }), { agentClient: agent, judgeClient, runAgent: async () => ok() }))[0]!;
+    expect(judgeCalls).toBe(2);
+    expect(rep.cases).toHaveLength(0);
+    expect(rep.summary.stoppedReason).toBe("judge_error");
+    expect(rep.summary.stoppedMessage).toContain("schema");
   });
 
   it("a judge api error (bad request shape) stops the whole run without rerunning the agent", async () => {

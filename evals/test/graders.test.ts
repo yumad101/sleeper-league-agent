@@ -1,7 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { describe, expect, it } from "vitest";
 import { caseOf, resultOf } from "./helpers.js";
-import { extractNumbers, gradeGrounding, gradeJudge, gradeTools, type JudgeClient } from "../src/graders.js";
+import { extractNumbers, gradeGrounding, gradeJudge, gradeTools, JudgeSchemaError, type JudgeClient } from "../src/graders.js";
 
 const call = (name: string, input: unknown = {}) => ({ name, input, ok: true, ms: 1 });
 
@@ -15,7 +15,7 @@ function judgeClient(body: unknown, stop_reason = "end_turn") {
           return {
             content: [{ type: "text", text: typeof body === "string" ? body : JSON.stringify(body), citations: null }],
             stop_reason,
-            model: "claude-sonnet-5-5",
+            model: "claude-sonnet-5-6",
             usage: { input_tokens: 1000, output_tokens: 200, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, iterations: null },
           } as never;
         },
@@ -121,7 +121,7 @@ describe("judge", () => {
     expect(j.perRubric).toEqual([true, true]);
     expect(j.costUsd).toBeCloseTo((1000 * 2 + 200 * 10) / 1e6, 8);
     const p = requests[0] as Record<string, unknown>;
-    expect(p.model).toBe("claude-sonnet-5-5");
+    expect(p.model).toBe("claude-sonnet-5-6");
     expect(p.betas).toEqual(["server-side-fallback-2026-07-01"]);
     expect(p.fallbacks).toBe("default");
     expect(p).not.toHaveProperty("thinking");
@@ -129,6 +129,10 @@ describe("judge", () => {
     const oc = p.output_config as { effort: string; format: { type: string } };
     expect(oc.effort).toBe("low");
     expect(oc.format.type).toBe("json_schema");
+  });
+  it("a schema_enforcement_failed stop is thrown as the judge's failure, not graded", async () => {
+    const { client } = judgeClient("", "schema_enforcement_failed");
+    await expect(gradeJudge(client, caseOf(), resultOf({ answer: "x" }))).rejects.toBeInstanceOf(JudgeSchemaError);
   });
   it("fails when any rubric item is false or the count is wrong", async () => {
     const a = await gradeJudge(judgeClient({ perRubric: [true, false], declined: false, reason: "no" }).client, caseOf(), resultOf({ answer: "x" }));

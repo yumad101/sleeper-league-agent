@@ -151,6 +151,14 @@ function judgeCost(usage: Anthropic.Beta.BetaMessage["usage"]): number {
   return parts.reduce((s, u) => s + costUsd("sonnet", u), 0);
 }
 
+/** The judge's structured output failed schema enforcement: the judge's failure, not the answer's. The runner retries it once. */
+export class JudgeSchemaError extends Error {
+  constructor(readonly cost: number) {
+    super("Judge stopped with schema_enforcement_failed.");
+    this.name = "JudgeSchemaError";
+  }
+}
+
 export async function gradeJudge(client: JudgeClient, c: GoldenCase, r: RunResult): Promise<JudgeResult> {
   const zeros = c.rubric.map(() => false);
   let truncated = false;
@@ -189,6 +197,8 @@ export async function gradeJudge(client: JudgeClient, c: GoldenCase, r: RunResul
       fallbacks: "default",
     });
   const cost = judgeCost(response.usage);
+  // Newer than some SDK type unions, so compare as a string.
+  if ((response.stop_reason as string | null) === "schema_enforcement_failed") throw new JudgeSchemaError(cost);
   if (response.stop_reason === "refusal") return done(false, zeros, "Judge refused to grade.", cost);
   if (response.stop_reason !== "end_turn") return done(false, zeros, `Judge stopped early (${response.stop_reason}); could not parse.`, cost);
   const text = response.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");

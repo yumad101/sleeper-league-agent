@@ -96,7 +96,7 @@ describe("runAgent", () => {
     const content = [
       { type: "thinking", thinking: "", signature: "sig-abc123" },
       { type: "redacted_thinking", data: "opaque-redacted-data" },
-      { type: "fallback", from: { model: "claude-opus-5-5" }, to: { model: "claude-sonnet-5-5" }, trigger: { type: "refusal", category: null } },
+      { type: "fallback", from: { model: "claude-opus-5-6" }, to: { model: "claude-sonnet-5-6" }, trigger: { type: "refusal", category: null } },
       text("Let me look."),
       toolUse("t1", "get_league", { league_id: LEAGUE }),
     ];
@@ -164,7 +164,7 @@ describe("runAgent", () => {
       expect(p).not.toHaveProperty("thinking");
       expect(p.max_tokens).toBe(4000);
     }
-    expect(seen.opus!.model).toBe("claude-opus-5-5");
+    expect(seen.opus!.model).toBe("claude-opus-5-6");
   });
 
   it("tool output never placed in system prompt", async () => {
@@ -203,18 +203,18 @@ describe("runAgent", () => {
 
     const f = fake([
       msg([toolUse("t1", "get_league", { league_id: LEAGUE })], "tool_use", {
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         usage: usage({ input_tokens: 100, output_tokens: 50, cache_creation_input_tokens: 400 }),
       }),
       msg([text("ok")], "end_turn", {
-        model: "claude-opus-5-5",
-        usage: usage({ input_tokens: 20, output_tokens: 30, cache_read_input_tokens: 400, iterations: [{ type: "fallback_message", model: "claude-opus-5-5", input_tokens: 20, output_tokens: 30, cache_read_input_tokens: 400, cache_creation_input_tokens: 0 }] as never }),
+        model: "claude-opus-5-6",
+        usage: usage({ input_tokens: 20, output_tokens: 30, cache_read_input_tokens: 400, iterations: [{ type: "fallback_message", model: "claude-opus-5-6", input_tokens: 20, output_tokens: 30, cache_read_input_tokens: 400, cache_creation_input_tokens: 0 }] as never }),
       }),
     ]);
     const r = await run(f.client, { model: "opus" });
     expect(r.usage).toEqual({ input: 120, output: 80, cacheRead: 400, cacheWrite: 400 });
     expect(r.costUsd).toBeCloseTo(costUsd("opus", r.usage), 12);
-    expect(r.servedBy).toBe("claude-opus-5-5");
+    expect(r.servedBy).toBe("claude-opus-5-6");
     expect(r.fallbackRan).toBe(true);
   });
 });
@@ -286,12 +286,12 @@ describe("runAgent edge paths", () => {
     });
     const f = fake([
       msg([text("ok")], "end_turn", {
-        model: "claude-sonnet-5-5",
+        model: "claude-sonnet-5-6",
         // top-level usage covers only the serving attempt; the declined opus attempt is in iterations
         usage: usage({
           input_tokens: 1000,
           output_tokens: 100,
-          iterations: [it("claude-opus-5-5", "message", 5000, 10, 0, 2000), it("claude-sonnet-5-5", "fallback_message", 1000, 100, 2000)] as never,
+          iterations: [it("claude-opus-5-6", "message", 5000, 10, 0, 2000), it("claude-sonnet-5-6", "fallback_message", 1000, 100, 2000)] as never,
         }),
       }),
     ]);
@@ -303,7 +303,7 @@ describe("runAgent edge paths", () => {
     expect(r.costUsd).toBeCloseTo(expected, 12);
     expect(r.costApprox).toBe(false);
     expect(r.fallbackRan).toBe(true);
-    expect(r.servedBy).toBe("claude-sonnet-5-5");
+    expect(r.servedBy).toBe("claude-sonnet-5-6");
   });
 
   it("flags costApprox when an iteration's model is not one of ours", async () => {

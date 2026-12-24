@@ -1,7 +1,7 @@
 export const MODELS = {
   haiku: "claude-haiku-5-5",
-  sonnet: "claude-sonnet-5-5",
-  opus: "claude-opus-5-5",
+  sonnet: "claude-sonnet-5-6",
+  opus: "claude-opus-5-6",
 } as const;
 
 export type ModelKey = keyof typeof MODELS;
@@ -23,8 +23,10 @@ export interface Rates {
 /**
  * Prices in USD per million tokens.
  *
- * Source: the claude-api skill's bundled docs, shared/models.md, shared/model-migration.md and
- * shared/prompt-caching.md (bundled docs dated 2026-11-03; checked 2026-12-23).
+ * Source: the Sonnet 5.6 and Opus 5.6 overview pages (platform.claude.com/docs/en/models/sonnet-5-6/overview and
+ * .../opus-5-6/overview), checked 2026-12-24: prices are unchanged from 5.5 and neither lists a long-context tier.
+ * Haiku 5.5 and the cache multipliers come from the claude-api skill's bundled docs, shared/models.md,
+ * shared/model-migration.md and shared/prompt-caching.md (dated 2026-11-03; checked 2026-12-23).
  * The live pricing page was not consulted; update from it before quoting numbers publicly.
  *
  * - input/output: haiku 0.10/0.50 (prompts of 100K tokens or fewer), sonnet 2/10, opus 4/20.
@@ -34,7 +36,7 @@ export interface Rates {
  * - cacheWrite: 5-minute TTL is 1.25x input (prompt-caching.md "Economics"): 0.125 / 2.50 / 5.00.
  * - longContext: Haiku 5.5 has a second rate card for prompts above 100K tokens: 0.50 in / 2.50 out
  *   (models.md, model-migration.md), with the same cache multipliers: 0.05 read, 0.625 write.
- *   Sonnet 5.5 and Opus 5.5 document no long-context tier (1M context at their listed prices), so they
+ *   Sonnet 5.6 and Opus 5.6 document no long-context tier (1M context at their listed prices), so they
  *   stay flat. None is invented here.
  */
 export const PRICES: Record<ModelKey, Rates & { longContext?: Rates & { above: number } }> = {

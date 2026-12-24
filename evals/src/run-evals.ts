@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { classifyApiError, MODELS, type ErrorKind, runAgent as realRunAgent, type AgentClient, type AgentEvent, type ModelKey, type RunOpts, type RunResult } from "agent";
 import { createFixtureSource, type SleeperSource } from "sleeper";
 import type { ToolContext } from "tools";
-import { gradeGrounding, gradeJudge, gradeTools, LEAGUE_ID, SEASON, type JudgeClient, type JudgeResult } from "./graders.js";
+import { gradeGrounding, gradeJudge, gradeTools, JudgeSchemaError, LEAGUE_ID, SEASON, type JudgeClient, type JudgeResult } from "./graders.js";
 import { renderLatest, summarize, type CaseResult, type EvalReport, type StoppedReason } from "./report.js";
 import { DEFAULT_FIXTURE, loadGolden, type GoldenCase } from "./schema.js";
 
@@ -263,6 +263,13 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
       try {
         return record("ok", r, await gradeJudge(deps.judgeClient, c, r));
       } catch (e) {
+        if (e instanceof JudgeSchemaError) {
+          // The judge's schema enforcement failed: retry once like a transient error, then end the run as judge_error.
+          if (tries === 1) return stop("judge_error", r.costUsd, `Judge failed schema enforcement twice: ${e.message}`);
+          if (!tryReserveRetry(r.costUsd)) return skipped(r);
+          if (await sleepThenAborted()) return stop("interrupted", r.costUsd);
+          continue;
+        }
         const kind = classifyApiError(e);
         const message = e instanceof Error ? e.message : String(e);
         if (isFatal(kind)) return stop(kind, r.costUsd);
