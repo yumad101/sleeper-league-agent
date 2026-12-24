@@ -1,18 +1,13 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import "server-only";
 import Anthropic from "@anthropic-ai/sdk";
 import { runAgent } from "agent";
-import { createFixtureSource, createHttpSource } from "sleeper";
-import { DEMO_SDK_MAX_RETRIES, DEMO_SDK_TIMEOUT_MS } from "../demo.config";
+import { createHttpSource } from "sleeper";
+import { DEMO_SDK_MAX_RETRIES, DEMO_SDK_TIMEOUT_MS, GLOBAL_RUNS_PER_HOUR } from "../demo.config";
 import { abortableClient, createAskHandler, stubAllowed, type AskDeps } from "./ask";
+import { FIXTURE_JSON } from "./fixture-data.generated";
+import { createMemorySource } from "./fixture-source";
 import { createRateLimiter, LIMITS } from "./guard";
 import { stubRunAgent } from "./stub";
-
-/** The bundled anonymized snapshot. `next start` runs in apps/demo; the traced Vercel bundle keeps repo paths. */
-function fixtureDir(): string {
-  const candidates = [join(process.cwd(), "../../fixtures/nba-2026"), join(process.cwd(), "fixtures/nba-2026")];
-  return candidates.find((d) => existsSync(join(d, "state__nba.json"))) ?? candidates[0]!;
-}
 
 let sdk: { key: string; client: Anthropic } | undefined;
 function sdkFor(apiKey: string): Anthropic {
@@ -29,8 +24,10 @@ const deps: AskDeps = {
   apiKey: () => process.env.ANTHROPIC_API_KEY,
   makeClient: (apiKey, signal) => abortableClient(sdkFor(apiKey), signal),
   liveSource: createHttpSource({ timeoutMs: 8000 }),
-  fixtureSource: createFixtureSource(fixtureDir()),
+  // The anonymized snapshot is bundled into the server code: no filesystem path to get wrong.
+  fixtureSource: createMemorySource(FIXTURE_JSON),
   limiter: createRateLimiter({ max: LIMITS.rateMax, windowMs: LIMITS.rateWindowMs }),
+  globalLimiter: createRateLimiter({ max: GLOBAL_RUNS_PER_HOUR, windowMs: 60 * 60 * 1000 }),
   stub,
 };
 

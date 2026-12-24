@@ -191,7 +191,12 @@ describe("runAgent", () => {
 
   it("costUsd sums usage at model prices", async () => {
     const u = { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000, cacheWrite: 1_000_000 };
-    expect(costUsd("haiku", u)).toBeCloseTo(0.1 + 0.5 + PRICES.haiku.cacheRead + PRICES.haiku.cacheWrite, 10);
+    // A 3M-token prompt is on Haiku's long-context card (changed on purpose when the tier was added).
+    expect(costUsd("haiku", u)).toBeCloseTo(0.5 + 2.5 + 0.05 + 0.625, 10);
+    expect(costUsd("haiku", { input: 20_000, output: 1000, cacheRead: 30_000, cacheWrite: 40_000 })).toBeCloseTo(
+      (20_000 * 0.1 + 1000 * 0.5 + 30_000 * PRICES.haiku.cacheRead + 40_000 * PRICES.haiku.cacheWrite) / 1e6,
+      12,
+    );
     expect(costUsd("sonnet", u)).toBeCloseTo(2 + 10 + 0.1 + 2.5, 10);
     expect(costUsd("opus", u)).toBeCloseTo(4 + 20 + 0.2 + 5, 10);
     expect(costUsd("sonnet", { input: 500, output: 200, cacheRead: 0, cacheWrite: 0 })).toBeCloseTo(0.003, 10);

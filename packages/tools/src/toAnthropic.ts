@@ -9,7 +9,12 @@ import type { ToolDef } from "./types.js";
 function anyOfNullable(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(anyOfNullable);
   if (!node || typeof node !== "object") return node;
-  const o = Object.fromEntries(Object.entries(node).map(([k, v]) => [k, anyOfNullable(v)])) as Record<string, unknown>;
+  const o = Object.fromEntries(
+    Object.entries(node)
+      // `pattern` is not in the documented strict-schema subset; such rules are enforced in executeTool.
+      .filter(([k, v]) => !(k === "pattern" && typeof v === "string"))
+      .map(([k, v]) => [k, anyOfNullable(v)]),
+  ) as Record<string, unknown>;
   const t = o.type;
   if (Array.isArray(t) && t.length === 2 && t.includes("null")) {
     const { type: _t, ...rest } = o;

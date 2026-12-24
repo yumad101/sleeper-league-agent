@@ -356,6 +356,35 @@ describe("retries never wait", () => {
   });
 });
 
+describe("shared run limits", () => {
+  it("the runner passes no limit overrides, so runAgent uses RUN_LIMITS (the demo's limits)", async () => {
+    const seen: RunOpts[] = [];
+    await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), D({ runAgent: async (o) => (seen.push(o), ok()) }));
+    expect(seen).toHaveLength(1);
+    for (const k of ["maxTurns", "maxTokens", "effort"]) expect(seen[0]).not.toHaveProperty(k);
+  });
+
+  it.each(["max_turns", "context_budget"] as const)("%s: an answer is graded; no answer fails", async (kind) => {
+    let judged = 0;
+    const good = judgeWith();
+    const judgeClient: JudgeClient = { beta: { messages: { create: async (p) => (judged++, good.beta.messages.create(p)) } } };
+    const withAnswer = async (o: RunOpts) => {
+      o.onEvent?.({ type: "error", kind, message: "stopped" });
+      return resultOf({ answer: "partial answer", stopReason: kind, costUsd: 0.01 });
+    };
+    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), { agentClient: agent, judgeClient, runAgent: withAnswer }))[0]!;
+    expect(judged).toBe(1);
+    expect(rep.cases[0]).toMatchObject({ status: "ok", pass: true });
+    const noAnswer = async (o: RunOpts) => {
+      o.onEvent?.({ type: "error", kind, message: "stopped" });
+      return resultOf({ answer: "", stopReason: kind, costUsd: 0.01 });
+    };
+    const rep2 = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), D({ runAgent: noAnswer })))[0]!;
+    expect(rep2.cases[0]).toMatchObject({ status: "ok", pass: false });
+    expect(rep2.cases[0]!.judge.reason).toMatch(new RegExp(`No answer \\(${kind}`));
+  });
+});
+
 describe("crash safety", () => {
   it("a throw stops the other workers, writes the partial report and rethrows", async () => {
     const out = dir();

@@ -3,23 +3,27 @@ import type { ModelKey } from "agent";
 /**
  * The model the public demo runs.
  * PROVISIONAL: "haiku" until Task 10 Step 4 picks the demo model from the eval results.
+ *
+ * Changing it means re-running the cost numbers: test/cost.test.ts asserts that the worst-case cost of
+ * one request (lib/cost.ts, from RUN_LIMITS and PRICES) is at most MAX_COST_PER_REQUEST_USD. A switch to
+ * sonnet or opus fails that test until the run limits or this cap change on purpose.
+ *
+ * Turn, token, fan-out, result-size and context limits are not set here: they are RUN_LIMITS in
+ * packages/agent, shared with the evals.
  */
 export const DEMO_MODEL: ModelKey = "haiku";
 
-/**
- * Per-request cost guards passed to runAgent.
- * - maxTurns: the evals run the agent default (8); the demo stops at 6 model calls. The longest golden
- *   cases (trade comparisons) need about 3 tool rounds plus the answer.
- * - maxTokens: per response. Kept at the agent default (4000) because adaptive thinking counts toward it
- *   and a cut-off response is wasted spend (the visitor only sees the resting message).
- * Revisit both once Task 10 has turn and token distributions.
- */
-export const DEMO_MAX_TURNS = 6;
-export const DEMO_MAX_TOKENS = 4000;
+/** Ceiling for the worst-case cost of one visitor request (checked by test/cost.test.ts). */
+export const MAX_COST_PER_REQUEST_USD = 0.1;
 
 /** SDK retries per request (SDK default is 2) and per-request timeout. */
 export const DEMO_SDK_MAX_RETRIES = 1;
 export const DEMO_SDK_TIMEOUT_MS = 50_000;
 
-/** Whole-run deadline, under the route's maxDuration (120 s). */
-export const DEMO_RUN_DEADLINE_MS = 110_000;
+/** Whole-request deadline, measured from handler entry, under the route's maxDuration (120 s). */
+export const DEMO_REQUEST_DEADLINE_MS = 110_000;
+/** Budget for all league checks (Sleeper calls) before the model runs. */
+export const LEAGUE_RESOLVE_BUDGET_MS = 20_000;
+
+/** Per-instance cap on model runs, all visitors together. Best-effort, like the per-IP limit. */
+export const GLOBAL_RUNS_PER_HOUR = 60;

@@ -5,6 +5,8 @@ import { TOOLS } from "tools";
 export const RESTING = "The demo is resting, try again later.";
 export const REFUSAL_TEXT = "I can't help with that one.";
 export const MAX_TURNS_TEXT = "That question needed too many steps; try a narrower one.";
+/** The only error kind a browser ever sees, so it can't tell a credit problem from an auth one. */
+export const PUBLIC_ERROR_KIND = "unavailable";
 
 const ANSWER_MAX = 8_000;
 const ARGS_MAX = 120;
@@ -23,7 +25,7 @@ export type PublicEvent =
   | { type: "tool_call"; name: string; args: string }
   | { type: "tool_result"; name: string; ok: boolean; ms: number }
   | { type: "final"; answer: string }
-  | { type: "error"; kind: ErrorKind; message: string };
+  | { type: "error"; kind: typeof PUBLIC_ERROR_KIND; message: string };
 
 const MESSAGES: Record<ErrorKind, string> = {
   credit: RESTING,
@@ -33,6 +35,7 @@ const MESSAGES: Record<ErrorKind, string> = {
   transient: RESTING,
   refusal: REFUSAL_TEXT,
   max_turns: MAX_TURNS_TEXT,
+  context_budget: MAX_TURNS_TEXT,
 };
 
 /** The fixed sentence a visitor sees for an error event. Never includes `e.message`. */
@@ -81,8 +84,8 @@ export function scrubEvent(e: AgentEvent): PublicEvent {
     case "final":
       return { type: "final", answer: clip(String(e.answer), ANSWER_MAX + 1) };
     case "error":
-      return { type: "error", kind: Object.hasOwn(MESSAGES, e.kind) ? e.kind : "api", message: toUserMessage(e) };
+      return { type: "error", kind: PUBLIC_ERROR_KIND, message: toUserMessage(e) };
     default:
-      return { type: "error", kind: "api", message: RESTING };
+      return { type: "error", kind: PUBLIC_ERROR_KIND, message: RESTING };
   }
 }

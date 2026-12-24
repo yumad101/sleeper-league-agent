@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { executeTool, toAnthropicTools, TOOLS, type ToolContext, type ToolOutput } from "tools";
+import { CHARS_PER_TOKEN_ESTIMATE, RUN_LIMITS } from "./limits.js";
 import { costUsd, MODELS, modelKeyFor, type ModelKey, type Usage } from "./models.js";
 import { SYSTEM_PROMPT } from "./prompt.js";
 
@@ -11,7 +12,7 @@ export interface AgentClient {
   beta: { messages: { create(params: CreateParams): PromiseLike<BetaMessage> } };
 }
 
-export type ErrorKind = "refusal" | "max_turns" | "api" | "credit" | "auth" | "rate_limit" | "transient";
+export type ErrorKind = "refusal" | "max_turns" | "context_budget" | "api" | "credit" | "auth" | "rate_limit" | "transient";
 
 /**
  * Classifies an SDK error by class, never by message text. Spend-limit classes are RateLimitError
@@ -69,6 +70,7 @@ export interface RunOpts {
   ctx: ToolContext;
   /** The caller's roster; evals pass the golden case's rosterId, the demo may omit it. */
   rosterId?: number;
+  /** Overrides for tests only; the evals and the demo use RUN_LIMITS. */
   maxTurns?: number;
   maxTokens?: number;
   effort?: "low" | "medium" | "high";
@@ -76,6 +78,23 @@ export interface RunOpts {
 }
 
 const REFUSAL_ANSWER = "I can't help with that one.";
+const TOO_MANY = { ok: false, reason: `too many parallel tool calls (max ${RUN_LIMITS.maxToolCallsPerTurn})` } as const;
+
+/**
+ * Caps one serialized tool result at RUN_LIMITS.maxToolResultChars, cutting the text (possibly mid-JSON)
+ * and ending it with a marker that says how much was left out. The result stays within the cap.
+ */
+export function capToolResult(s: string, max: number = RUN_LIMITS.maxToolResultChars): string {
+  if (s.length <= max) return s;
+  // The marker's length depends on the number in it; size the cut so text + marker <= max.
+  let keep = max - 40;
+  for (;;) {
+    if (keep <= 0) return s.slice(0, max);
+    const marker = `…[truncated: ${s.length - keep} chars omitted]`;
+    if (keep + marker.length <= max) return s.slice(0, keep) + marker;
+    keep -= keep + marker.length - max;
+  }
+}
 const FALLBACK_BETA = "server-side-fallback-2026-07-01";
 
 export function userMessage(ctx: ToolContext, question: string, rosterId?: number): string {
@@ -91,7 +110,7 @@ export function userMessage(ctx: ToolContext, question: string, rosterId?: numbe
 
 /** Builds the request. Every field is typed by the SDK (fallbacks, cache_control and output_config included), so no casts. */
 export function buildRequest(opts: RunOpts, messages: Anthropic.Beta.BetaMessageParam[]): CreateParams {
-  const { model, maxTokens = 4000, effort = "medium" } = opts;
+  const { model, maxTokens = RUN_LIMITS.maxTokens, effort = RUN_LIMITS.effort } = opts;
   const withFallback = model === "sonnet" || model === "opus";
   return {
     model: MODELS[model],
@@ -114,7 +133,7 @@ function textOf(m: BetaMessage): string {
 }
 
 export async function runAgent(opts: RunOpts): Promise<RunResult> {
-  const { client, model, question, ctx, rosterId, maxTurns = 8, onEvent } = opts;
+  const { client, model, question, ctx, rosterId, maxTurns = RUN_LIMITS.maxTurns, onEvent } = opts;
   const started = Date.now();
   const usage: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const toolCalls: RunResult["toolCalls"] = [];
@@ -127,6 +146,11 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
   let costTotal = 0;
   let costApprox = false;
   let turns = 0;
+  /** For the context budget: the last request's prompt and output tokens, and tool-result chars appended since. */
+  let lastPrompt = 0;
+  let lastOutput = 0;
+  let pendingChars = 0;
+  let lastText = "";
 
   const finish = (): RunResult => ({
     answer,
@@ -148,6 +172,13 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
   };
 
   while (turns < maxTurns) {
+    if (turns > 0) {
+      const estimate = lastPrompt + lastOutput + Math.ceil(pendingChars / CHARS_PER_TOKEN_ESTIMATE);
+      if (estimate > RUN_LIMITS.contextBudgetTokens) {
+        answer = lastText;
+        return fail("context_budget", `Stopped: the next request (~${estimate} tokens) would exceed the ${RUN_LIMITS.contextBudgetTokens}-token context budget.`, "context_budget");
+      }
+    }
     let response: BetaMessage;
     try {
       response = await client.beta.messages.create(buildRequest(opts, messages));
@@ -191,6 +222,10 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
       if (!key) costApprox = true;
       costTotal += costUsd(key ?? model, u);
     }
+    lastPrompt = response.usage.input_tokens + (response.usage.cache_read_input_tokens ?? 0) + (response.usage.cache_creation_input_tokens ?? 0);
+    lastOutput = response.usage.output_tokens;
+    pendingChars = 0;
+    lastText = textOf(response) || lastText;
     servedBy = response.model;
     if ((response.usage.iterations ?? []).some((i) => i.type === "fallback_message")) fallbackRan = true;
     stopReason = response.stop_reason ?? "";
@@ -223,8 +258,12 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
     // On the last allowed turn there is no next request to use the results, so don't run the tools.
     if (turns >= maxTurns) break;
 
+    // Fan-out cap: only the first maxToolCallsPerTurn blocks run; each extra one still gets its own
+    // tool_result (the API needs one per tool_use), marked as an error.
+    const runnable = uses.slice(0, RUN_LIMITS.maxToolCallsPerTurn);
+    const extra = uses.slice(RUN_LIMITS.maxToolCallsPerTurn);
     const results = await Promise.all(
-      uses.map(async (u) => {
+      runnable.map(async (u) => {
         onEvent?.({ type: "tool_call", name: u.name, input: u.input });
         const t0 = Date.now();
         const out = await executeTool(u.name, u.input, ctx);
@@ -240,10 +279,14 @@ export async function runAgent(opts: RunOpts): Promise<RunResult> {
       blocks.push({
         type: "tool_result",
         tool_use_id: u.id,
-        content: JSON.stringify(out),
+        content: capToolResult(JSON.stringify(out)),
         ...(out.ok ? {} : { is_error: true }),
       });
     }
+    for (const u of extra) {
+      blocks.push({ type: "tool_result", tool_use_id: u.id, content: JSON.stringify(TOO_MANY), is_error: true });
+    }
+    for (const b of blocks) pendingChars += typeof b.content === "string" ? b.content.length : 0;
     messages.push({ role: "user", content: blocks });
   }
 

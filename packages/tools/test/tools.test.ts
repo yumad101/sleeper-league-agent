@@ -114,6 +114,32 @@ describe("tools", () => {
     expect(await executeTool("nope", {}, ctx)).toEqual({ ok: false, reason: "unknown tool" });
   });
 
+  it("executeTool rejects ids that aren't digits and seasons that aren't 4 digits, before any Sleeper call", async () => {
+    const calls: string[] = [];
+    const spy: ToolContext = { ...ctx, src: { get: async (p: string) => (calls.push(p), ctx.src.get(p)) } as SleeperSource };
+    for (const [name, input, field] of [
+      ["get_rosters", { league_id: "1/../../user/x" }, "league_id"],
+      ["get_league", { league_id: "" }, "league_id"],
+      ["get_league", { league_id: "1".repeat(26) }, "league_id"],
+      ["list_user_leagues", { user_id: "12?x=1", season: "2026" }, "user_id"],
+      ["list_user_leagues", { user_id: "123", season: "26" }, "season"],
+    ] as const) {
+      const r = await executeTool(name, input, spy);
+      expect(r).toMatchObject({ ok: false });
+      expect((r as { reason: string }).reason).toContain(field);
+    }
+    expect(calls).toEqual([]);
+    expect(await executeTool("get_league", { league_id: LEAGUE }, spy)).toMatchObject({ ok: true });
+  });
+
+  it("toAnthropicTools strips string `pattern` keywords (not in the strict subset)", async () => {
+    const { z } = await import("zod");
+    const def = { name: "p", description: "d", input: z.object({ id: z.string().regex(/^\d+$/) }), run: async () => ({ ok: true as const, data: null }) };
+    const [t] = toAnthropicTools([def]);
+    expect(JSON.stringify(t!.input_schema)).not.toContain("pattern");
+    for (const tool of toAnthropicTools(TOOLS)) expect(JSON.stringify(tool.input_schema)).not.toContain('"pattern"');
+  });
+
   it("sleeper failure becomes ok:false", async () => {
     const timeoutSrc: SleeperSource = { get: async () => { throw new SleeperError("timeout"); } };
     const typeErrSrc: SleeperSource = { get: async () => { throw new TypeError("x is not iterable"); } };

@@ -63,10 +63,32 @@ export function createRateLimiter(opts: { max: number; windowMs: number; maxKeys
 
 const defaultLimiter = createRateLimiter({ max: LIMITS.rateMax, windowMs: LIMITS.rateWindowMs });
 
-/** First x-forwarded-for hop (Vercel sets this header), else "unknown". Capped so it can't bloat the map. */
+/**
+ * The rate-limit key: the first x-forwarded-for hop (Vercel sets this header), else "unknown".
+ * IPv6 addresses are keyed by their /64, since one client usually holds a whole /64; an IPv4-mapped
+ * IPv6 address is keyed as IPv4. Capped so it can't bloat the map.
+ */
 export function clientIp(headers: Headers): string {
-  const first = (headers.get("x-forwarded-for") ?? "").split(",")[0]?.trim() ?? "";
-  return first ? first.slice(0, 64) : "unknown";
+  let first = (headers.get("x-forwarded-for") ?? "").split(",")[0]?.trim() ?? "";
+  if (!first) return "unknown";
+  first = first.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1"); // [v6]:port
+  if (first.includes(":")) return ipv6Prefix64(first) ?? first.slice(0, 64);
+  return first.slice(0, 64);
+}
+
+/** "2001:db8:a:b:1:2:3:4" → "2001:db8:a:b::/64"; "::ffff:1.2.3.4" → "1.2.3.4"; null if not IPv6. */
+function ipv6Prefix64(raw: string): string | null {
+  const addr = raw.split("%")[0]!.toLowerCase(); // drop a zone id
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(addr);
+  if (mapped) return mapped[1]!;
+  if (!/^[0-9a-f:]+$/.test(addr) || addr.split("::").length > 2) return null;
+  const [head, tail] = addr.includes("::") ? addr.split("::") : [addr, undefined];
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  if (tail === undefined && h.length !== 8) return null;
+  const groups = tail === undefined ? h : [...h, ...Array<string>(8 - h.length - t.length).fill("0"), ...t];
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+  return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":")}::/64`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -135,8 +157,10 @@ export function validateRequest(
 
 export type Resolved = { ok: true; ctx: ToolContext; rosterId?: number } | { ok: false; message: string };
 
+const SLOW: { ok: false; message: string } = { ok: false, message: "Sleeper didn't respond in time. Try again in a minute." };
+
 function sleeperFailure(e: unknown): { ok: false; message: string } {
-  if (e instanceof SleeperError && e.kind === "timeout") return { ok: false, message: "Sleeper didn't respond in time. Try again in a minute." };
+  if (e instanceof SleeperError && e.kind === "timeout") return SLOW;
   return { ok: false, message: "Couldn't reach Sleeper right now. Try again later." };
 }
 
@@ -150,7 +174,25 @@ const SEASON_RE = /^\d{4}$/;
  * - a username → that user's first current-season NBA league, as their roster when found
  * Messages are fixed sentences; Sleeper error text is never shown.
  */
-export async function resolveLeague(src: SleeperSource, league: string | undefined, opts: { fixture: SleeperSource }): Promise<Resolved> {
+export async function resolveLeague(
+  src: SleeperSource,
+  league: string | undefined,
+  opts: { fixture: SleeperSource; budgetMs?: number },
+): Promise<Resolved> {
+  // One budget for all the checks together (each Sleeper call also has its own 8 s timeout).
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const overBudget = new Promise<Resolved>((resolve) => {
+    timer = setTimeout(() => resolve(SLOW), opts.budgetMs ?? 20_000);
+  });
+  try {
+    return await Promise.race([resolveUnbounded(src, league, opts.fixture), overBudget]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveUnbounded(src: SleeperSource, league: string | undefined, fixture: SleeperSource): Promise<Resolved> {
+  const opts = { fixture };
   if (!league) {
     try {
       const state = await getState(opts.fixture, "nba");

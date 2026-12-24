@@ -5,6 +5,18 @@ import { expect, test, type Page } from "@playwright/test";
 const NOTE = "Default league is an anonymized snapshot. Paste your own public Sleeper league ID to try it live.";
 const RESTING = "The demo is resting, try again later.";
 const shots = process.env.E2E_SCREENSHOT_DIR;
+/** Opt-in only: a key alone (say, left in the shell) never starts a spending run. */
+const live = process.env.DEMO_E2E_LIVE === "1" && (!!process.env.ANTHROPIC_API_KEY || !!process.env.E2E_BASE_URL);
+
+/** Fails the test on any CSP violation the page reports. */
+function watchCsp(page: Page): string[] {
+  const violations: string[] = [];
+  page.on("console", (m) => {
+    if (/Content Security Policy|Refused to (execute|load|apply|connect)/i.test(m.text())) violations.push(m.text());
+  });
+  page.on("pageerror", (e) => violations.push(String(e)));
+  return violations;
+}
 
 async function noHorizontalScroll(page: Page) {
   const { scrollWidth, innerWidth } = await page.evaluate(() => ({
@@ -26,6 +38,7 @@ async function askFirstChip(page: Page, answerTimeout: number) {
 
 test.describe("stub mode (no API call)", { tag: "@stub" }, () => {
   test("first chip → tool rows → answer", async ({ page }) => {
+    const csp = watchCsp(page);
     await askFirstChip(page, 30_000);
     await expect(page.getByTestId("tool-row")).toHaveCount(2);
     await expect(page.getByTestId("tool-row").first()).toContainText("get_rosters");
@@ -34,6 +47,7 @@ test.describe("stub mode (no API call)", { tag: "@stub" }, () => {
     // Markdown is rendered as elements, never as raw HTML.
     await expect(page.getByTestId("answer").locator("strong")).toHaveText("Start Ausar Thompson.");
     await expect(page.getByTestId("answer").locator("li")).toHaveCount(2);
+    expect(csp).toEqual([]);
     if (shots) {
       mkdirSync(shots, { recursive: true });
       await page.screenshot({ path: join(shots, "demo-desktop.png"), fullPage: true });
@@ -69,15 +83,19 @@ test.describe("stub mode (no API call)", { tag: "@stub" }, () => {
 
 test.describe("production build", { tag: "@prod" }, () => {
   test("ignores DEMO_STUB_AGENT and, without a key, shows the resting message", async ({ page }) => {
-    test.skip(!!process.env.ANTHROPIC_API_KEY || !!process.env.E2E_BASE_URL, "would make a live call when a key is present");
-    await page.goto("/");
+    test.skip(live || !!process.env.E2E_BASE_URL, "the server has the key in a live run");
+    const csp = watchCsp(page);
+    const res = await page.goto("/");
+    expect(res?.headers()["content-security-policy"]).toContain("default-src 'self'");
+    expect(res?.headers()["content-security-policy"]).not.toContain("unsafe-eval");
     await page.getByRole("group", { name: "Example questions" }).getByRole("button").first().click();
     await expect(page.getByTestId("error")).toHaveText(RESTING);
     await expect(page.getByTestId("tool-row")).toHaveCount(0);
+    expect(csp).toEqual([]);
   });
 
   test("live: first chip → tool rows → answer within 60 s; no horizontal scroll at 390px", async ({ page }) => {
-    test.skip(!process.env.ANTHROPIC_API_KEY && !process.env.E2E_BASE_URL, "live E2E needs the demo key (Task 0)");
+    test.skip(!live, "live E2E needs the demo key (Task 0) and DEMO_E2E_LIVE=1");
     await page.setViewportSize({ width: 390, height: 844 });
     await askFirstChip(page, 60_000);
     await noHorizontalScroll(page);

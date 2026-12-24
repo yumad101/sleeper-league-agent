@@ -56,9 +56,17 @@ export function replayAgent(events: AgentEvent[], seen: RunOpts[] = []) {
   };
 }
 
-export const neverAgent = async (): Promise<RunResult> => {
-  throw new Error("runAgent must not be called");
-};
+/** A runAgent stand-in that must not be called: it counts calls (assert `.calls === 0`) and throws. */
+export function neverAgent(): ((opts: RunOpts) => Promise<RunResult>) & { calls: number } {
+  const f = Object.assign(
+    async (_opts: RunOpts): Promise<RunResult> => {
+      f.calls++;
+      throw new Error("runAgent must not be called");
+    },
+    { calls: 0 },
+  );
+  return f;
+}
 
 export async function readLines(res: Response): Promise<unknown[]> {
   const text = await res.text();

@@ -7,7 +7,8 @@ import { defineConfig, devices } from "@playwright/test";
  *   It is refused when NODE_ENV is production, and `next start` always runs production, so the stub
  *   E2E needs the dev server.
  * - "prod": `next start` on the production build (run `pnpm build` first). Also given
- *   DEMO_STUB_AGENT=1, to prove a production build ignores it. Live tests run here only with a key.
+ *   DEMO_STUB_AGENT=1, to prove a production build ignores it. The live test runs only with
+ *   DEMO_E2E_LIVE=1 plus ANTHROPIC_API_KEY (local) or E2E_BASE_URL (a preview with the key set there).
  * With E2E_BASE_URL (a preview deploy), no server starts and only the "prod" project runs against it.
  */
 const freePort = () =>
@@ -46,7 +47,9 @@ export default defineConfig({
         {
           command: `${next} start -H 127.0.0.1 -p ${process.env.E2E_PROD_PORT}`,
           url: prodURL,
-          env: { DEMO_STUB_AGENT: "1" },
+          // The key reaches the server only for the opt-in live run (DEMO_E2E_LIVE=1), so a key that
+          // happens to be in the shell can't make the other tests spend.
+          env: { DEMO_STUB_AGENT: "1", ANTHROPIC_API_KEY: process.env.DEMO_E2E_LIVE === "1" ? (process.env.ANTHROPIC_API_KEY ?? "") : "" },
           reuseExistingServer: false,
           timeout: 60_000,
         },

@@ -1,13 +1,15 @@
 import { join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
-import { MODELS, runAgent, type AgentClient, type AgentEvent, type RunOpts } from "agent";
-import { createFixtureSource } from "sleeper";
+import { MODELS, RUN_LIMITS, runAgent, type AgentClient, type AgentEvent, type RunOpts } from "agent";
+import { createFixtureSource, type SleeperSource } from "sleeper";
 import { describe, expect, it } from "vitest";
-import { DEMO_MAX_TOKENS, DEMO_MAX_TURNS, DEMO_MODEL } from "../demo.config";
+import { DEMO_MODEL } from "../demo.config";
 import { abortableClient, createAskHandler, stubAllowed, type AskDeps } from "../lib/ask";
 import { MAX_TURNS_TEXT, RESTING } from "../lib/events";
 import { createRateLimiter, FIXTURE_LEAGUE_ID } from "../lib/guard";
 import { STUB_EVENTS, stubRunAgent } from "../lib/stub";
+import { createMemorySource } from "../lib/fixture-source";
+import { FIXTURE_JSON } from "../lib/fixture-data.generated";
 import { fakeSource, neverAgent, readLines, replayAgent, STATE } from "./helpers";
 
 const FIXTURES = join(import.meta.dirname, "../../../fixtures/nba-2026");
@@ -16,12 +18,13 @@ const noClient: AgentClient = { beta: { messages: { create: () => Promise.reject
 
 function handler(over: Partial<AskDeps> = {}) {
   return createAskHandler({
-    runAgent: neverAgent,
+    runAgent: neverAgent(),
     apiKey: () => KEY,
     makeClient: () => noClient,
     liveSource: fakeSource({ "state/nba": STATE }),
-    fixtureSource: createFixtureSource(FIXTURES),
+    fixtureSource: createMemorySource(FIXTURE_JSON),
     limiter: createRateLimiter({ max: 10, windowMs: 600_000 }),
+    globalLimiter: createRateLimiter({ max: 60, windowMs: 3_600_000 }),
     ...over,
   });
 }
@@ -37,9 +40,11 @@ const post = (body: unknown, signal?: AbortSignal) =>
 describe("POST /api/ask: key and stub mode", () => {
   it("returns the resting message, not a crash, when ANTHROPIC_API_KEY is missing", async () => {
     for (const apiKey of [undefined, "", "   "]) {
-      const res = await handler({ apiKey: () => apiKey, runAgent: neverAgent })(post({ question: "Who should I start?" }));
+      const never = neverAgent();
+      const res = await handler({ apiKey: () => apiKey, runAgent: never })(post({ question: "Who should I start?" }));
       expect(res.status).toBe(503);
       expect(await res.json()).toEqual({ error: RESTING });
+      expect(never.calls).toBe(0);
     }
   });
 
@@ -81,16 +86,19 @@ describe("POST /api/ask: streaming", () => {
     expect(lines).toEqual([
       { type: "tool_call", name: "get_rosters", args: expect.any(String) },
       { type: "tool_result", name: "get_rosters", ok: true, ms: 40 },
-      { type: "error", kind: "max_turns", message: MAX_TURNS_TEXT },
+      { type: "error", kind: "unavailable", message: MAX_TURNS_TEXT },
     ]);
   });
 
-  it("runs the demo model with the cost guards and the fixture roster", async () => {
+  it("runs the demo model on RUN_LIMITS (no overrides, like the evals) with the fixture roster", async () => {
     const seen: RunOpts[] = [];
     const res = await handler({ runAgent: replayAgent([{ type: "final", answer: "ok" }], seen) })(post({ question: "Who should I start?" }));
     await res.text();
     expect(seen).toHaveLength(1);
-    expect(seen[0]).toMatchObject({ model: DEMO_MODEL, maxTurns: DEMO_MAX_TURNS, maxTokens: DEMO_MAX_TOKENS, rosterId: 1, question: "Who should I start?" });
+    expect(seen[0]).toMatchObject({ model: DEMO_MODEL, rosterId: 1, question: "Who should I start?" });
+    for (const k of ["maxTurns", "maxTokens", "effort"]) expect(seen[0]).not.toHaveProperty(k);
+    // runAgent's effective limits are RUN_LIMITS (asserted in packages/agent/test/limits.test.ts).
+    expect(RUN_LIMITS).toMatchObject({ maxTurns: 6, maxTokens: 4000, effort: "medium" });
     expect(seen[0]?.ctx).toMatchObject({ leagueId: FIXTURE_LEAGUE_ID, sport: "nba", season: "2026", week: 10 });
     expect(MODELS[DEMO_MODEL]).toMatch(/^claude-(haiku|sonnet|opus)-5-5$/);
   });
@@ -102,7 +110,7 @@ describe("POST /api/ask: streaming", () => {
     const res = await handler({ runAgent: crash })(post({ question: "Who should I start?" }));
     const text = await res.clone().text();
     expect(text).not.toMatch(/TypeError|route\.js|TOPSECRET/);
-    expect(await readLines(res)).toEqual([{ type: "error", kind: "api", message: RESTING }]);
+    expect(await readLines(res)).toEqual([{ type: "error", kind: "unavailable", message: RESTING }]);
   });
 
   it("validation errors are JSON with 400 / 429 and never reach Sleeper or the model", async () => {
@@ -139,6 +147,66 @@ describe("POST /api/ask: streaming", () => {
     await reader.cancel();
     expect(signal?.aborted).toBe(true);
     release();
+  });
+});
+
+describe("POST /api/ask: deadline and global cap", () => {
+  it("the deadline counts from handler entry and always ends the stream with a terminal event", async () => {
+    let t = 0;
+    const slowLive: SleeperSource = {
+      get: async <T,>(p: string): Promise<T> => {
+        t += 40; // each Sleeper call "takes" 40 ms of the request's time
+        return (p === "state/nba" ? STATE : { league_id: "123456789", sport: "nba", season: "2026" }) as T;
+      },
+    };
+    const hang = async (opts: RunOpts) => {
+      opts.onEvent?.({ type: "tool_call", name: "get_rosters", input: {} });
+      return new Promise<never>(() => {}); // never returns
+    };
+    const res = await handler({ runAgent: hang, liveSource: slowLive, deadlineMs: 100, now: () => t })(
+      post({ question: "Who should I start?", league: "123456789" }),
+    );
+    // 80 ms went on league checks, so only 20 ms of real time remain for the run.
+    const t0 = Date.now();
+    const lines = await readLines(res);
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(lines.at(-1)).toEqual({ type: "error", kind: "unavailable", message: MAX_TURNS_TEXT });
+    expect(lines.filter((l) => (l as { type: string }).type === "error")).toHaveLength(1);
+  });
+
+  it("a request already past the deadline never starts the model", async () => {
+    let t = 0;
+    const never = neverAgent();
+    const live: SleeperSource = { get: async <T,>(p: string) => ((t += 1000), (p === "state/nba" ? STATE : { league_id: "123456789", sport: "nba", season: "2026" })) as T };
+    const res = await handler({ runAgent: never, liveSource: live, deadlineMs: 500, now: () => t })(post({ question: "Who?", league: "123456789" }));
+    expect(await readLines(res)).toEqual([{ type: "error", kind: "unavailable", message: MAX_TURNS_TEXT }]);
+    expect(never.calls).toBe(0);
+  });
+
+  it("caps model runs per instance; only requests that reach the model count", async () => {
+    const globalLimiter = createRateLimiter({ max: 2, windowMs: 3_600_000 });
+    const h = handler({ globalLimiter, limiter: createRateLimiter({ max: 100, windowMs: 1000 }), runAgent: replayAgent([{ type: "final", answer: "ok" }]) });
+    // Rejected before the model (bad league): not counted.
+    for (let i = 0; i < 3; i++) expect((await h(post({ question: "Who should I start?", league: "1234" }))).status).toBe(400);
+    expect((await h(post({ question: "Who should I start?" }))).status).toBe(200);
+    expect((await h(post({ question: "Who should I start?" }))).status).toBe(200);
+    const third = await h(post({ question: "Who should I start?" }));
+    expect(third.status).toBe(503);
+    expect(await third.json()).toEqual({ error: RESTING });
+  });
+});
+
+describe("credit error end to end", () => {
+  it("a spend-limit error from the SDK, through the real runAgent and the handler, streams only the resting text", async () => {
+    const raw = "Your credit balance is too low to access the Anthropic API. request_id=req_011";
+    const sdk = {
+      beta: { messages: { create: () => Promise.reject(new Anthropic.PaymentRequiredError(402, { type: "error", error: { type: "billing_error", message: raw } }, raw, new Headers())) } },
+    } as unknown as Anthropic;
+    const res = await handler({ runAgent, makeClient: (_k, s) => abortableClient(sdk, s) })(post({ question: "Who should I start?" }));
+    const text = await res.clone().text();
+    expect(text).not.toContain("credit");
+    expect(text).not.toContain("req_011");
+    expect(await readLines(res)).toEqual([{ type: "error", kind: "unavailable", message: RESTING }]);
   });
 });
 

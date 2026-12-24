@@ -1,22 +1,23 @@
-import { join } from "node:path";
-import { createFixtureSource, createHttpSource, SleeperError } from "sleeper";
+import { createHttpSource, SleeperError, type SleeperSource } from "sleeper";
 import { describe, expect, it } from "vitest";
 import { createAskHandler, type AskDeps } from "../lib/ask";
 import { RESTING, toUserMessage } from "../lib/events";
 import { clientIp, createRateLimiter, FIXTURE_LEAGUE_ID, readJsonBody, resolveLeague, validateRequest } from "../lib/guard";
+import { createMemorySource } from "../lib/fixture-source";
+import { FIXTURE_JSON } from "../lib/fixture-data.generated";
 import { fakeSource, nbaLeague, neverAgent, STATE } from "./helpers";
 
-const FIXTURES = join(import.meta.dirname, "../../../fixtures/nba-2026");
 const fresh = () => ({ limiter: createRateLimiter({ max: 10, windowMs: 600_000 }) });
 
 function handler(over: Partial<AskDeps> = {}) {
   return createAskHandler({
-    runAgent: neverAgent,
+    runAgent: neverAgent(),
     apiKey: () => "sk-test-key",
     makeClient: () => ({ beta: { messages: { create: () => Promise.reject(new Error("no API calls in tests")) } } }),
     liveSource: fakeSource({ "state/nba": STATE }),
-    fixtureSource: createFixtureSource(FIXTURES),
+    fixtureSource: createMemorySource(FIXTURE_JSON),
     limiter: createRateLimiter({ max: 10, windowMs: 600_000 }),
+    globalLimiter: createRateLimiter({ max: 60, windowMs: 3_600_000 }),
     ...over,
   });
 }
@@ -79,6 +80,22 @@ describe("clientIp", () => {
     expect(clientIp(new Headers({ "x-forwarded-for": " , " }))).toBe("unknown");
     expect(clientIp(new Headers({ "x-forwarded-for": "x".repeat(500) })).length).toBeLessThanOrEqual(64);
   });
+
+  it("keys IPv6 by /64 and IPv4-mapped IPv6 as IPv4", () => {
+    const ip = (v: string) => clientIp(new Headers({ "x-forwarded-for": v }));
+    expect(ip("2001:db8:aaaa:bbbb:1:2:3:4")).toBe("2001:db8:aaaa:bbbb::/64");
+    expect(ip("2001:0db8:aaaa:bbbb:ffff:ffff:ffff:ffff")).toBe("2001:db8:aaaa:bbbb::/64");
+    expect(ip("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(ip("[2001:db8:aaaa:bbbb::9]:443")).toBe("2001:db8:aaaa:bbbb::/64");
+    expect(ip("::ffff:203.0.113.9")).toBe("203.0.113.9");
+    expect(ip("fe80::1%eth0")).toBe("fe80:0:0:0::/64");
+    expect(ip("not:an::ip::x")).toBe("not:an::ip::x");
+    // Two addresses in one /64 share a limit.
+    const limiter = createRateLimiter({ max: 1, windowMs: 1000 });
+    expect(limiter.hit(ip("2001:db8:1:2::a"), 0)).toBe(true);
+    expect(limiter.hit(ip("2001:db8:1:2::b"), 0)).toBe(false);
+    expect(limiter.hit(ip("2001:db8:1:3::a"), 0)).toBe(true);
+  });
 });
 
 describe("readJsonBody", () => {
@@ -93,7 +110,7 @@ describe("readJsonBody", () => {
 });
 
 describe("resolveLeague", () => {
-  const fixture = createFixtureSource(FIXTURES);
+  const fixture = createMemorySource(FIXTURE_JSON);
 
   it("no league → the bundled anonymized fixture league, roster 1", async () => {
     const r = await resolveLeague(fakeSource({}), undefined, { fixture });
@@ -140,6 +157,15 @@ describe("resolveLeague", () => {
     if (!r.ok) expect(r.message).toMatch(/no NBA league/i);
   });
 
+  it("gives all league checks one overall budget (20 s in production; 30 ms here)", async () => {
+    // Each call answers just inside its own timeout; together they would take far longer.
+    const slow: SleeperSource = { get: () => new Promise((r) => setTimeout(() => r(STATE as never), 20)) };
+    const t0 = Date.now();
+    const r = await resolveLeague(slow, "some_user", { fixture, budgetMs: 30 });
+    expect(r).toEqual({ ok: false, message: "Sleeper didn't respond in time. Try again in a minute." });
+    expect(Date.now() - t0).toBeLessThan(200);
+  });
+
   it("turns a Sleeper timeout into a clear message (8 s in production; 20 ms here)", async () => {
     const hang: typeof fetch = () => new Promise(() => {});
     const r = await resolveLeague(createHttpSource({ timeoutMs: 20, fetchImpl: hang }), "123456789", { fixture });
@@ -154,10 +180,12 @@ describe("resolveLeague", () => {
 describe("POST /api/ask", () => {
   it("rejects unknown league before calling the model", async () => {
     const live = fakeSource({ "state/nba": STATE }); // league/123456789 is a 404
-    const res = await handler({ runAgent: neverAgent, liveSource: live })(post({ question: "How is my team doing?", league: "123456789" }));
+    const never = neverAgent();
+    const res = await handler({ runAgent: never, liveSource: live })(post({ question: "How is my team doing?", league: "123456789" }));
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: expect.stringMatching(/No Sleeper league/) });
     expect(live.calls).toContain("league/123456789");
+    expect(never.calls).toBe(0);
   });
 });
 

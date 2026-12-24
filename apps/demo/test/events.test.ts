@@ -1,19 +1,21 @@
 import type { AgentEvent, ErrorKind } from "agent";
 import { describe, expect, it } from "vitest";
-import { MAX_TURNS_TEXT, REFUSAL_TEXT, RESTING, scrubEvent, summarizeArgs, toUserMessage } from "../lib/events";
+import { MAX_TURNS_TEXT, PUBLIC_ERROR_KIND, REFUSAL_TEXT, RESTING, scrubEvent, summarizeArgs, toUserMessage } from "../lib/events";
 
 const SECRET = "sk-ant-api03-SECRETSECRET";
 
+const cases: [ErrorKind, string][] = [
+  ["credit", RESTING],
+  ["auth", RESTING],
+  ["rate_limit", RESTING],
+  ["api", RESTING],
+  ["transient", RESTING],
+  ["refusal", REFUSAL_TEXT],
+  ["max_turns", MAX_TURNS_TEXT],
+  ["context_budget", MAX_TURNS_TEXT],
+];
+
 describe("toUserMessage", () => {
-  const cases: [ErrorKind, string][] = [
-    ["credit", RESTING],
-    ["auth", RESTING],
-    ["rate_limit", RESTING],
-    ["api", RESTING],
-    ["transient", RESTING],
-    ["refusal", REFUSAL_TEXT],
-    ["max_turns", MAX_TURNS_TEXT],
-  ];
   it.each(cases)("%s → fixed text, never the raw message", (kind, text) => {
     const msg = toUserMessage({ type: "error", kind, message: `boom ${SECRET} at Object.<anonymous> (/var/task/x.js:1:1)` });
     expect(msg).toBe(text);
@@ -33,7 +35,12 @@ describe("toUserMessage", () => {
 
 describe("scrubEvent", () => {
   it("replaces error text with the visitor message", () => {
-    expect(scrubEvent({ type: "error", kind: "auth", message: `invalid x-api-key ${SECRET}` })).toEqual({ type: "error", kind: "auth", message: RESTING });
+    expect(scrubEvent({ type: "error", kind: "auth", message: `invalid x-api-key ${SECRET}` })).toEqual({ type: "error", kind: "unavailable", message: RESTING });
+  });
+
+  it.each(cases)("%s → the one public kind, so a browser can't tell kinds apart", (kind, text) => {
+    expect(PUBLIC_ERROR_KIND).toBe("unavailable");
+    expect(scrubEvent({ type: "error", kind, message: "x" })).toEqual({ type: "error", kind: "unavailable", message: text });
   });
 
   it("sends a tool call's name and a short args summary, never the raw input", () => {

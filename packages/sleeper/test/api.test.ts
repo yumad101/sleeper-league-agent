@@ -86,3 +86,21 @@ describe("api helpers", () => {
     expect(get).toHaveBeenCalledWith("players/nba/trending/add?lookback_hours=24&limit=25");
   });
 });
+
+describe("path encoding", () => {
+  it("encodes every interpolated segment, so an input can't add segments or query params", async () => {
+    const { getLeague, getMatchups, getUserLeagues, getRosters } = await import("../src/index.js");
+    const paths: string[] = [];
+    const rec = { get: async <T,>(p: string) => (paths.push(p), {} as T) };
+    await getLeague(rec, "1/../../user/x?y=1");
+    await getRosters(rec, "1#frag");
+    await getMatchups(rec, "123", 3);
+    await getUserLeagues(rec, "9/x", "nba", "2026&a=b");
+    expect(paths).toEqual([
+      "league/1%2F..%2F..%2Fuser%2Fx%3Fy%3D1",
+      "league/1%23frag/rosters",
+      "league/123/matchups/3",
+      "user/9%2Fx/leagues/nba/2026%26a%3Db",
+    ]);
+  });
+});
