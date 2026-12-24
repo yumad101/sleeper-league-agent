@@ -232,6 +232,13 @@ describe("transient errors", () => {
     expect(rep.summary.stoppedReason).toBeFalsy();
   });
 
+  it("each recorded case keeps the answer and the tool calls for error analysis", async () => {
+    const out = dir();
+    const r = resultOf({ answer: "Start him.", costUsd: 0.01, toolCalls: [{ name: "get_rosters", input: { league_id: "x" }, ok: true, ms: 3 }] });
+    await runEvals(base(out, { budget: 50, cases: [cases[0]!] }), D({ runAgent: async () => r }));
+    expect(readReport(out).cases[0]).toMatchObject({ answer: "Start him.", toolCalls: [{ name: "get_rosters", input: { league_id: "x" } }] });
+  });
+
   it("a judge schema_enforcement_failed call's cost counts toward spend", async () => {
     // 1M sonnet input tokens at $2/MTok: $2 per failed judge call.
     const billedFail = (): never => ({ content: [], stop_reason: "schema_enforcement_failed", model: "claude-sonnet-5-6", usage: { input_tokens: 1_000_000, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, iterations: null } }) as never;
@@ -545,5 +552,17 @@ describe("report", () => {
       expect(rows[1]).toContain("100.0%");
       expect(md).toContain("Fallback runs");
     });
+  });
+
+  it("appends notes.md below the table when it exists, so a new run keeps the hand-written analysis", async () => {
+    const out = dir();
+    const fs = await import("node:fs");
+    const cs = [mk("a", 0, 4000)];
+    fs.writeFileSync(join(out, "r.json"), JSON.stringify({ label: "base", date: "2026-12-22", model: "haiku", trials: 1, cases: cs, summary: summarize(cs, null) }));
+    expect(renderLatest(out)).not.toContain("## Notes");
+    fs.writeFileSync(join(out, "notes.md"), "## Notes\n\nBefore and after.\n");
+    const md = renderLatest(out);
+    expect(md.indexOf("| haiku")).toBeLessThan(md.indexOf("## Notes"));
+    expect(md.endsWith("Before and after.\n")).toBe(true);
   });
 });

@@ -1,0 +1,8 @@
+{
+  "model": "haiku",
+  "trialPassRates": [1, 1, 1],
+  "ciPassRate": 1,
+  "copiedFrom": "evals/results/baseline-run.json",
+  "measuredOn": "2026-12-24",
+  "command": "pnpm eval -- --models haiku --subset ci --trials 3 --budget 1.5 --label baseline-ci --concurrency 2 --out evals/results/baseline-run.json"
+}

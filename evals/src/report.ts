@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ModelKey } from "agent";
 import type { JudgeResult } from "./graders.js";
@@ -43,6 +43,10 @@ export interface CaseResult {
   agentCostUsd: number;
   judgeCostUsd: number;
   fallbackRan: boolean;
+  /** The agent's final answer, kept for error analysis (graders already ran on it). Absent in older reports. */
+  answer?: string;
+  /** Tool names and inputs the agent sent, in order. Absent in older reports. */
+  toolCalls?: { name: string; input: unknown }[];
 }
 
 export interface EvalSummary {
@@ -113,7 +117,10 @@ const pct = (x: number): string => `${(x * 100).toFixed(1)}%`;
 const usd = (x: number): string => `$${x.toFixed(3)}`;
 const secs = (ms: number): string => `${(ms / 1000).toFixed(1)}s`;
 
-/** latest.md: one row per (label, model), newest first, from every report JSON in the dir. */
+/** Hand-written analysis kept below the generated table; renderLatest appends it so a new run does not drop it. */
+export const NOTES_FILE = "notes.md";
+
+/** latest.md: one row per (label, model), newest first, from every report JSON in the dir, then notes.md if present. */
 export function renderLatest(resultsDir: string): string {
   const reports: EvalReport[] = [];
   for (const f of readdirSync(resultsDir).filter((x) => x.endsWith(".json")).sort()) {
@@ -149,5 +156,7 @@ export function renderLatest(resultsDir: string): string {
       `| ${r.model} | ${r.label} | ${r.date} | ${r.trials} | ${pct(s.passRate)} (${passed}/${graded.length})${partial} | ${secs(s.latencyP50Ms)} | ${secs(s.latencyP95Ms)} | ${usd(s.costPerTaskUsd)} | ${s.fallbackRuns} |`,
     );
   }
-  return `${lines.join("\n")}\n`;
+  const notesPath = join(resultsDir, NOTES_FILE);
+  const notes = existsSync(notesPath) ? readFileSync(notesPath, "utf8").trim() : "";
+  return `${lines.join("\n")}\n${notes ? `\n${notes}\n` : ""}`;
 }

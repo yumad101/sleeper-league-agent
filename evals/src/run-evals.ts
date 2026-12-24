@@ -219,6 +219,8 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
           agentCostUsd: r.costUsd,
           judgeCostUsd: judge.costUsd,
           fallbackRan: r.fallbackRan,
+          answer: r.answer,
+          toolCalls: r.toolCalls.map((t) => ({ name: t.name, input: t.input })),
         },
       };
     };

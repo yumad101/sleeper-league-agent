@@ -27,7 +27,7 @@ Turns, max tokens, effort, tool fan-out per turn, tool-result size and the conte
 | SDK timeout per request | 50 s | SDK default |
 | Whole-request deadline | 110 s from handler entry, under `maxDuration` 120 s; league checks have 20 s of it | none |
 | Transient API failure | shown as "The demo is resting" | the case is retried once |
-| Model | `DEMO_MODEL` in `demo.config.ts` (provisional: haiku) | every model in the run |
+| Model | `DEMO_MODEL` in `demo.config.ts` (haiku, chosen in `evals/results/latest.md`) | every model in the run |
 
 `test/cost.test.ts` bounds the worst-case cost of one request from `RUN_LIMITS` and `PRICES`
 (`lib/cost.ts`): $0.0792 on haiku, under the $0.10 cap. Switching `DEMO_MODEL` to sonnet or opus fails

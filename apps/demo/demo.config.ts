@@ -2,7 +2,9 @@ import type { ModelKey } from "agent";
 
 /**
  * The model the public demo runs.
- * PROVISIONAL: "haiku" until Task 10 Step 4 picks the demo model from the eval results.
+ * Chosen by the Step 4 rule in evals/results/latest.md ("Demo model"): the cheapest model whose pass rate is
+ * within 5 points of the best. On the 2026-12-24 runs that is haiku (95.3% after the prompt change, the best
+ * measured rate).
  *
  * Changing it means re-running the cost numbers: test/cost.test.ts asserts that the worst-case cost of
  * one request (lib/cost.ts, from RUN_LIMITS and PRICES) is at most MAX_COST_PER_REQUEST_USD. A switch to
