@@ -11,13 +11,13 @@ export interface AgentClient {
   beta: { messages: { create(params: CreateParams): PromiseLike<BetaMessage> } };
 }
 
-export type ErrorKind = "refusal" | "max_turns" | "api" | "credit" | "auth" | "rate_limit";
+export type ErrorKind = "refusal" | "max_turns" | "api" | "credit" | "auth" | "rate_limit" | "transient";
 
 /**
  * Classifies an SDK error by class, never by message text. Spend-limit classes are RateLimitError
  * subclasses, so they come first. Returns null for anything that is not an API/credential error (a bug).
  */
-export function classifyApiError(e: unknown): "credit" | "auth" | "rate_limit" | "api" | null {
+export function classifyApiError(e: unknown): "credit" | "auth" | "rate_limit" | "transient" | "api" | null {
   if (
     e instanceof Anthropic.EnforcedSpendLimitReachedError ||
     e instanceof Anthropic.ContractSpendLimitReachedError ||
@@ -28,6 +28,15 @@ export function classifyApiError(e: unknown): "credit" | "auth" | "rate_limit" |
   if (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError || e instanceof Anthropic.CredentialsError)
     return "auth";
   if (e instanceof Anthropic.RateLimitError) return "rate_limit";
+  // Transient = worth one retry: connection failures (including timeouts), 5xx (529 overloaded included), 408 and 409.
+  // Every other APIError (400 invalid request, 404 model not found, 413, 422...) is deterministic: "api".
+  if (
+    e instanceof Anthropic.APIConnectionError ||
+    e instanceof Anthropic.InternalServerError ||
+    e instanceof Anthropic.RequestTimeoutError ||
+    e instanceof Anthropic.ConflictError
+  )
+    return "transient";
   if (e instanceof Anthropic.APIError) return "api";
   return null;
 }

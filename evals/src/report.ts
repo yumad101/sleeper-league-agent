@@ -4,15 +4,32 @@ import type { ModelKey } from "agent";
 import type { JudgeResult } from "./graders.js";
 import type { gradeGrounding, gradeTools } from "./graders.js";
 
-/** Why a run ended before every case ran. "interrupted" is Ctrl-C; "error" is an unexpected throw. */
-export type StoppedReason = "budget" | "credit" | "auth" | "rate_limit" | "error" | "interrupted" | null;
+/**
+ * Why a run ended before every case ran. "interrupted" is Ctrl-C; "error" is an unexpected throw;
+ * "judge_error" is a deterministic judge request failure (the request shape is wrong); "errors" is the
+ * circuit breaker (3 consecutive error cases for a model).
+ */
+export type StoppedReason =
+  | "budget"
+  | "credit"
+  | "auth"
+  | "rate_limit"
+  | "error"
+  | "interrupted"
+  | "judge_error"
+  | "errors"
+  | null;
 
 export interface CaseResult {
   id: string;
   category: string;
   trial: number;
-  /** "error" = the API failed twice (or the judge did); the case is left out of rates, latency and $/task. */
-  status: "ok" | "error";
+  /**
+   * "ok" = graded. "fail" = the agent could not answer (a deterministic API error such as a 400); graded as a
+   * failure and counted in every rate. "error" = a transient API failure twice in a row (agent or judge); the
+   * case is left out of rates, latency and $/task.
+   */
+  status: "ok" | "fail" | "error";
   /** Set on error cases. */
   error?: string;
   pass: boolean;
@@ -20,7 +37,7 @@ export interface CaseResult {
   grounding: ReturnType<typeof gradeGrounding>;
   judge: JudgeResult;
   latencyMs: number;
-  /** Agent plus judge, including any retried attempts. */
+  /** Agent plus judge for the final attempt. Failed attempts are not here; they count in summary.totalCostUsd. */
   costUsd: number;
   /** The final attempt's agent cost. */
   agentCostUsd: number;
@@ -45,6 +62,8 @@ export interface EvalSummary {
   stoppedForBudget: boolean;
   /** Why the run ended early; "auth" (no or bad credentials) is an addition to budget/credit. */
   stoppedReason: StoppedReason;
+  /** Detail for stoppedReason "judge_error". */
+  stoppedMessage?: string;
 }
 
 export interface EvalReport {
@@ -64,8 +83,8 @@ export function percentile(values: number[], p: number): number {
   return sorted[Math.min(rank, sorted.length) - 1]!;
 }
 
-export function summarize(all: CaseResult[], stoppedReason: StoppedReason, extraCostUsd = 0): EvalSummary {
-  const cases = all.filter((c) => c.status === "ok");
+export function summarize(all: CaseResult[], stoppedReason: StoppedReason, extraCostUsd = 0, stoppedMessage?: string): EvalSummary {
+  const cases = all.filter((c) => c.status !== "error");
   const n = cases.length;
   const cats: Record<string, { pass: number; n: number }> = {};
   for (const c of cases) {
@@ -86,6 +105,7 @@ export function summarize(all: CaseResult[], stoppedReason: StoppedReason, extra
     fallbackRuns: cases.filter((c) => c.fallbackRan).length,
     stoppedForBudget: stoppedReason === "budget",
     stoppedReason,
+    ...(stoppedMessage ? { stoppedMessage } : {}),
   };
 }
 
@@ -121,7 +141,7 @@ export function renderLatest(resultsDir: string): string {
   ];
   for (const r of rows) {
     const s = r.summary;
-    const graded = r.cases.filter((c) => c.status === "ok");
+    const graded = r.cases.filter((c) => c.status !== "error");
     const passed = graded.filter((c) => c.pass).length;
     const errs = s.errorCases ?? 0;
     const partial = (errs ? `, ${errs} error${errs === 1 ? "" : "s"}` : "") + (s.stoppedReason ? ` (partial: ${s.stoppedReason})` : "");

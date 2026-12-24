@@ -47,7 +47,7 @@ const base = (resultsDir: string, over: object = {}) => ({
 const agent = { beta: { messages: { create: async () => { throw new Error("unused"); } } } } as never;
 const D = (over: Pick<EvalDeps, "runAgent"> & Partial<EvalDeps>): EvalDeps => ({ agentClient: agent, judgeClient: judge, ...over });
 const ok = (cost = 0.01): RunResult => resultOf({ answer: "ok", costUsd: cost });
-const errEvent = (o: RunOpts, kind: "credit" | "auth" | "rate_limit" | "api", stopReason: string): RunResult => {
+const errEvent = (o: RunOpts, kind: "credit" | "auth" | "rate_limit" | "api" | "transient", stopReason: string): RunResult => {
   o.onEvent?.({ type: "error", kind, message: "boom" } satisfies AgentEvent);
   return resultOf({ stopReason, costUsd: 0.05 });
 };
@@ -127,9 +127,18 @@ describe("fatal errors", () => {
     expect(readdirSync(out).filter((f) => f.endsWith(".json"))).toEqual([]);
   });
 
-  it("a 401 message without an auth kind is not treated as auth", async () => {
-    const runAgent = async (o: RunOpts) => errEvent(o, "api", "api_error");
-    const rep = (await runEvals(base(dir(), { budget: 50 }), D({ runAgent })))[0]!;
+  it("an agent api error (400, 404...) is a normal FAIL: not retried, counted in passRate", async () => {
+    let n = 0;
+    const runAgent = async (o: RunOpts) => {
+      n++;
+      return errEvent(o, "api", "api_error");
+    };
+    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), D({ runAgent })))[0]!;
+    expect(n).toBe(1);
+    expect(rep.cases[0]).toMatchObject({ status: "fail", pass: false });
+    expect(rep.cases[0]!.error).toContain("boom");
+    expect(rep.summary.passRate).toBe(0);
+    expect(rep.summary.errorCases).toBe(0);
     expect(rep.summary.stoppedReason).toBeNull();
   });
 
@@ -162,7 +171,7 @@ describe("transient errors", () => {
     let n = 0;
     const runAgent = async (o: RunOpts) => {
       calls.push(o.question);
-      return ++n === 1 ? errEvent(o, "api", "api_error") : ok();
+      return ++n === 1 ? errEvent(o, "transient", "transient") : ok();
     };
     const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), D({ runAgent })))[0]!;
     expect(calls).toHaveLength(2);
@@ -172,7 +181,7 @@ describe("transient errors", () => {
 
   it("a case that fails twice is an error case, excluded from the rates", async () => {
     const out = dir();
-    const runAgent = async (o: RunOpts) => (o.rosterId === 2 ? errEvent(o, "api", "api_error") : ok(0.1));
+    const runAgent = async (o: RunOpts) => (o.rosterId === 2 ? errEvent(o, "transient", "transient") : ok(0.1));
     const cs = [cases[0]!, caseOf({ id: "bad", ctx: { week: 10, rosterId: 2 }, expect: { tools: [] } })];
     const rep = (await runEvals(base(out, { budget: 50, cases: cs }), D({ runAgent })))[0]!;
     expect(rep.cases).toHaveLength(2);
@@ -185,13 +194,97 @@ describe("transient errors", () => {
     expect(renderLatest(out)).toMatch(/1 error/);
   });
 
-  it("a transient judge error is retried, then counted as an error case", async () => {
-    let calls = 0;
-    const judgeClient: JudgeClient = { beta: { messages: { create: async () => { calls++; throw new Anthropic.InternalServerError(500, { error: { message: "x" } }, "x", h); } } } };
-    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), { agentClient: agent, judgeClient, runAgent: async () => ok() }))[0]!;
-    expect(calls).toBe(2);
+  it("a transient judge error retries only the judge; a second failure is an error case", async () => {
+    let judgeCalls = 0;
+    let agentCalls = 0;
+    const judgeClient: JudgeClient = { beta: { messages: { create: async () => { judgeCalls++; throw new Anthropic.InternalServerError(500, { error: { message: "x" } }, "x", h); } } } };
+    const runAgent = async () => (agentCalls++, ok());
+    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), { agentClient: agent, judgeClient, runAgent }))[0]!;
+    expect(judgeCalls).toBe(2);
+    expect(agentCalls).toBe(1);
     expect(rep.cases[0]).toMatchObject({ status: "error" });
     expect(rep.summary.errorCases).toBe(1);
+    expect(rep.summary.totalCostUsd).toBeCloseTo(0.01, 8); // the agent run was real spend
+  });
+
+  it("a judge that fails once with a transient error then succeeds grades normally", async () => {
+    let judgeCalls = 0;
+    const good = judgeWith();
+    const judgeClient: JudgeClient = { beta: { messages: { create: async (p) => { if (++judgeCalls === 1) throw new Anthropic.InternalServerError(500, { error: { message: "x" } }, "x", h); return good.beta.messages.create(p); } } } };
+    let agentCalls = 0;
+    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!] }), { agentClient: agent, judgeClient, runAgent: async () => (agentCalls++, ok()) }))[0]!;
+    expect(agentCalls).toBe(1);
+    expect(rep.cases[0]).toMatchObject({ status: "ok", pass: true });
+  });
+
+  it("a judge api error (bad request shape) stops the whole run without rerunning the agent", async () => {
+    const out = dir();
+    let agentCalls = 0;
+    let judgeCalls = 0;
+    const good = judgeWith();
+    const judgeClient: JudgeClient = {
+      beta: { messages: { create: async (p) => { if (++judgeCalls === 2) throw new Anthropic.BadRequestError(400, { error: { message: "bad output_config" } }, "bad output_config", h); return good.beta.messages.create(p); } } },
+    };
+    const rep = (await runEvals(base(out, { budget: 50 }), { agentClient: agent, judgeClient, runAgent: async () => (agentCalls++, ok()) }))[0]!;
+    expect(agentCalls).toBe(2);
+    expect(judgeCalls).toBe(2);
+    expect(rep.cases).toHaveLength(1);
+    expect(rep.summary.stoppedReason).toBe("judge_error");
+    expect(rep.summary.stoppedMessage).toContain("bad output_config");
+    expect(readReport(out).cases).toHaveLength(1);
+  });
+
+  it("3 consecutive error cases trip the breaker", async () => {
+    const out = dir();
+    let n = 0;
+    const runAgent = async (o: RunOpts) => {
+      n++;
+      return n <= 6 ? errEvent(o, "transient", "transient") : ok();
+    };
+    const rep = (await runEvals(base(out, { budget: 50 }), D({ runAgent })))[0]!;
+    expect(rep.cases).toHaveLength(3);
+    expect(rep.cases.every((c) => c.status === "error")).toBe(true);
+    expect(rep.summary.stoppedReason).toBe("errors");
+    expect(n).toBe(6);
+  });
+
+  it("an error case between successes does not trip the breaker", async () => {
+    let n = 0;
+    const runAgent = async (o: RunOpts) => (++n === 3 || n === 4 ? errEvent(o, "transient", "transient") : ok());
+    const rep = (await runEvals(base(dir(), { budget: 50 }), D({ runAgent })))[0]!;
+    expect(rep.cases).toHaveLength(5);
+    expect(rep.summary.errorCases).toBe(1);
+    expect(rep.summary.stoppedReason).toBeNull();
+  });
+
+  it("does not retry when the retry would overshoot the budget (and records no case)", async () => {
+    let n = 0;
+    const runAgent = async (o: RunOpts) => (n++, errEvent(o, "transient", "transient")); // costs 0.05 per attempt
+    const rep = (await runEvals(base(dir(), { budget: 0.6, cases: [cases[0]!] }), D({ runAgent })))[0]!;
+    expect(n).toBe(1);
+    expect(rep.cases).toHaveLength(0);
+    expect(rep.summary.stoppedReason).toBe("budget");
+    expect(rep.summary.totalCostUsd).toBeCloseTo(0.05, 8);
+  });
+
+  it("retries when the budget has room for another reservation", async () => {
+    let n = 0;
+    const rep = (await runEvals(base(dir(), { budget: 5, cases: [cases[0]!] }), D({ runAgent: async (o) => (++n === 1 ? errEvent(o, "transient", "transient") : ok()) })))[0]!;
+    expect(n).toBe(2);
+    expect(rep.cases[0]).toMatchObject({ status: "ok" });
+  });
+
+  it("an abort skips a pending retry", async () => {
+    const ac = new AbortController();
+    let n = 0;
+    const runAgent = async (o: RunOpts) => {
+      n++;
+      ac.abort();
+      return errEvent(o, "transient", "transient");
+    };
+    const rep = (await runEvals(base(dir(), { budget: 50, cases: [cases[0]!], signal: ac.signal }), D({ runAgent })))[0]!;
+    expect(n).toBe(1);
+    expect(rep.summary.stoppedReason).toBe("interrupted");
   });
 });
 
@@ -209,6 +302,16 @@ describe("crash safety", () => {
     expect(rep.cases).toHaveLength(2);
     expect(rep.summary.stoppedReason).toBe("error");
     expect(readdirSync(out).filter((f) => f.includes(".tmp"))).toEqual([]);
+  });
+
+  it("no extra case starts after a crash, even when workers were waiting on the budget", async () => {
+    let started = 0;
+    const runAgent = async (): Promise<RunResult> => {
+      started++;
+      throw new TypeError("bug");
+    };
+    await expect(runEvals(base(dir(), { budget: 0.5, concurrency: 3 }), D({ runAgent }))).rejects.toThrow("bug");
+    expect(started).toBe(1);
   });
 
   it("rewrites the report after every completed case", async () => {

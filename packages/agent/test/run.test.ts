@@ -322,14 +322,20 @@ describe("runAgent API errors", () => {
     ["auth", new Anthropic.AuthenticationError(401, { error: { message: "bad key" } }, "bad key", h), "auth"],
     ["permission denied", new Anthropic.PermissionDeniedError(403, { error: { message: "no" } }, "no", h), "auth"],
     ["missing credentials", new Anthropic.CredentialsError("no key"), "auth"],
-    ["overloaded", new Anthropic.OverloadedError(529, { error: { message: "busy" } }, "busy", h), "api"],
-    ["connection", new Anthropic.APIConnectionError({ message: "down" }), "api"],
+    ["overloaded", new Anthropic.OverloadedError(529, { error: { message: "busy" } }, "busy", h), "transient"],
+    ["connection", new Anthropic.APIConnectionError({ message: "down" }), "transient"],
+    ["connection timeout", new Anthropic.APIConnectionTimeoutError(), "transient"],
+    ["request timeout 408", new Anthropic.RequestTimeoutError(408, { error: { message: "t" } }, "t", h), "transient"],
+    ["conflict 409", new Anthropic.ConflictError(409, { error: { message: "c" } }, "c", h), "transient"],
+    ["model not found 404", new Anthropic.NotFoundError(404, { error: { message: "nf" } }, "nf", h), "api"],
+    ["unprocessable 422", new Anthropic.UnprocessableEntityError(422, { error: { message: "u" } }, "u", h), "api"],
+    ["too large 413", new Anthropic.ContentTooLargeError(413, { error: { message: "l" } }, "l", h), "api"],
     ["credit", new Anthropic.BadRequestError(400, { error: { message: "Your credit balance is too low" } }, "Your credit balance is too low", h), "credit"],
     ["other bad request", new Anthropic.BadRequestError(400, { error: { message: "nope" } }, "nope", h), "api"],
     ["enforced spend limit", new Anthropic.EnforcedSpendLimitReachedError(429, { error: { message: "monthly cap" } }, "monthly cap", h), "credit"],
     ["contract spend limit", new Anthropic.ContractSpendLimitReachedError(429, { error: { message: "contract cap" } }, "contract cap", h), "credit"],
     ["payment required", new Anthropic.PaymentRequiredError(402, { error: { message: "billing" } }, "billing", h), "credit"],
-    ["server", new Anthropic.InternalServerError(500, { error: { message: "boom" } }, "boom", h), "api"],
+    ["server", new Anthropic.InternalServerError(500, { error: { message: "boom" } }, "boom", h), "transient"],
   ];
   for (const [name, err, kind] of cases) {
     it(`maps ${name} to a ${kind} error event and still returns a result`, async () => {
