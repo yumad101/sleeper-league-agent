@@ -30,6 +30,8 @@ export interface EvalOpts {
   date?: string;
   /** Wait before the single retry of a transient API failure; default 1000. */
   retryDelayMs?: number;
+  /** Exact report path; only valid with a single model. Default: <resultsDir>/<date>-<label>-<model>.json. */
+  outFile?: string;
   /** Aborting stops the run after in-flight cases settle; the partial report is still written. */
   signal?: AbortSignal;
 }
@@ -117,7 +119,7 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
     const reason: StoppedReason = incomplete ? (final ? stopped : (stopped ?? "interrupted")) : null;
     const report: EvalReport = { label, date, model, trials, cases: cs, summary: summarize(cs, reason, extra.get(model)!, reason === "judge_error" ? stopMessage : undefined) };
     if (cs.length > 0) {
-      const file = join(resultsDir, `${date}-${label}-${model}.json`);
+      const file = opts.outFile ?? join(resultsDir, `${date}-${label}-${model}.json`);
       writeFileSync(`${file}.tmp`, `${JSON.stringify(report, null, 2)}\n`);
       renameSync(`${file}.tmp`, file);
     }
@@ -350,7 +352,7 @@ export async function runEvals(opts: EvalOpts, deps: EvalDeps): Promise<EvalRepo
 // ---------------------------------------------------------------- CLI
 
 const USAGE =
-  "Usage: pnpm eval -- --models haiku,sonnet,opus --trials 1 --budget 30 --label baseline [--subset ci] [--concurrency 4] [--dry-run]";
+  "Usage: pnpm eval -- --models haiku,sonnet,opus --trials 1 --budget 30 --label baseline [--subset ci] [--out file.json] [--concurrency 4] [--dry-run]";
 
 export function parseCli(argv: string[]): { opts: Omit<EvalOpts, "cases">; subset?: string; dryRun: boolean } {
   const { values } = parseArgs({
@@ -361,6 +363,7 @@ export function parseCli(argv: string[]): { opts: Omit<EvalOpts, "cases">; subse
       budget: { type: "string" },
       label: { type: "string" },
       subset: { type: "string" },
+      out: { type: "string" },
       concurrency: { type: "string", default: "4" },
       "dry-run": { type: "boolean", default: false },
     },
@@ -378,6 +381,7 @@ export function parseCli(argv: string[]): { opts: Omit<EvalOpts, "cases">; subse
   };
   const label = need(values.label, "label");
   if (!/^[\w.-]+$/.test(label)) throw new Error(`--label may only contain letters, digits, ".", "_" and "-".`);
+  if (values.out && models.length !== 1) throw new Error("--out needs exactly one model.");
   if (values.subset && values.subset !== "ci") throw new Error(`Unknown --subset "${values.subset}" (only "ci").`);
   return {
     opts: {
@@ -386,6 +390,7 @@ export function parseCli(argv: string[]): { opts: Omit<EvalOpts, "cases">; subse
       budget: num(need(values.budget, "budget"), "budget"),
       label,
       concurrency: num(values.concurrency!, "concurrency", true),
+      ...(values.out ? { outFile: values.out } : {}),
     },
     subset: values.subset,
     dryRun: values["dry-run"]!,

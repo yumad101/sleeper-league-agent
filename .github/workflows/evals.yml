@@ -7,14 +7,18 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: evals-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   evals:
+    # Draft PRs are skipped; manual dispatch always runs.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       # Mapped here because `secrets.*` cannot be used directly in a step `if`.
       HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       DEMO_MODEL: ${{ vars.EVAL_MODEL || 'haiku' }}
     steps:
       - name: Skip notice (no API key)
@@ -33,15 +37,17 @@ jobs:
         if: env.HAS_KEY == 'true'
       - name: Run CI eval subset (budget $0.50)
         if: env.HAS_KEY == 'true'
-        run: pnpm eval -- --models "$DEMO_MODEL" --subset ci --budget 0.50 --label ci
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: pnpm eval -- --models "$DEMO_MODEL" --subset ci --budget 0.50 --label ci --out "$GITHUB_WORKSPACE/evals/results/ci-run.json"
       - name: Gate against baseline
         if: env.HAS_KEY == 'true'
-        run: pnpm --filter evals exec tsx scripts/ci-gate.ts
+        run: pnpm --filter evals exec tsx scripts/ci-gate.ts "$GITHUB_WORKSPACE/evals/results/ci-run.json"
       - uses: actions/upload-artifact@v4
         if: always() && env.HAS_KEY == 'true'
         with:
           name: eval-results
           path: |
-            evals/results/*-ci-*.json
+            evals/results/ci-run.json
             evals/results/latest.md
           if-no-files-found: warn
