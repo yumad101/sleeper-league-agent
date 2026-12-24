@@ -15,3 +15,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r test
       - run: pnpm -r typecheck
+      - run: pnpm --filter demo build
+      - run: pnpm --filter demo exec playwright install --with-deps chromium
+      # Stub-mode E2E (no API key, no API call) plus the production-build check that stub mode is off.
+      - run: pnpm --filter demo e2e

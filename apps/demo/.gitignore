@@ -1,0 +1,9 @@
+.next
+next-env.d.ts
+*.tsbuildinfo
+/test-results
+/playwright-report
+.vercel
+# Written by `next dev` (Next.js agent rules); not part of the demo.
+AGENTS.md
+CLAUDE.md

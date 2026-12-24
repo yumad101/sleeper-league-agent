@@ -1,0 +1,296 @@
+/*
+ * Court-floor palette: chalk paper, navy ink, pine paint for actions, hardwood for the tool log.
+ * One memorable element: the play-by-play tool log. Everything else stays quiet.
+ */
+:root {
+  --paper: #f2f4ef;
+  --ink: #18222c;
+  --muted: #4a5763;
+  --line: #c9d0c8;
+  --field: #ffffff;
+  --pine: #0d6b57;
+  --pine-ink: #ffffff;
+  --wood: #8a5a1f;
+  --fail: #a3261b;
+  --focus: #1f5fbf;
+  --head: "Avenir Next Condensed", "Roboto Condensed", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #121a20;
+    --ink: #e5ebe7;
+    --muted: #a7b3ad;
+    --line: #34424a;
+    --field: #1a242b;
+    --pine: #5cc8a8;
+    --pine-ink: #0b1a15;
+    --wood: #e0a95e;
+    --fail: #ff8a7a;
+    --focus: #8fb8ff;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1rem/1.55 var(--body);
+  overflow-wrap: anywhere;
+}
+
+.wrap {
+  width: 100%;
+  max-width: 42rem;
+  margin: 0 auto;
+  padding: 0 1.25rem;
+}
+
+main.wrap {
+  padding-top: 3rem;
+  padding-bottom: 2rem;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--head);
+  font-stretch: condensed;
+  line-height: 1.1;
+  margin: 0;
+}
+
+h1 {
+  font-size: clamp(2.25rem, 8vw, 3.25rem);
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+h2 {
+  font-size: 1.35rem;
+  font-weight: 700;
+  margin: 2rem 0 0.75rem;
+}
+
+h3 {
+  font-size: 1.15rem;
+  font-weight: 700;
+  margin: 1.25rem 0 0.5rem;
+}
+
+.intro p {
+  color: var(--muted);
+  margin: 0.75rem 0 2rem;
+  max-width: 36rem;
+}
+
+a {
+  color: var(--pine);
+  text-underline-offset: 0.15em;
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Form */
+.ask label {
+  display: block;
+  font-weight: 600;
+  font-size: 0.95rem;
+  margin-bottom: 0.35rem;
+}
+
+textarea,
+input {
+  width: 100%;
+  font: inherit;
+  color: var(--ink);
+  background: var(--field);
+  border: 1.5px solid var(--line);
+  border-radius: 6px;
+  padding: 0.65rem 0.75rem;
+}
+
+textarea {
+  resize: vertical;
+  min-height: 5.5rem;
+}
+
+textarea:focus,
+input:focus {
+  border-color: var(--pine);
+}
+
+.row {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-end;
+  margin-top: 0.9rem;
+}
+
+.league {
+  flex: 1;
+  min-width: 0;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+}
+
+button[type="submit"] {
+  font-family: var(--head);
+  font-stretch: condensed;
+  font-weight: 700;
+  font-size: 1.15rem;
+  background: var(--pine);
+  color: var(--pine-ink);
+  border: 0;
+  border-radius: 6px;
+  padding: 0.62rem 1.5rem;
+  min-height: 2.9rem;
+}
+
+button:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.note {
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin: 0.6rem 0 1rem;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.chip {
+  background: transparent;
+  color: var(--ink);
+  border: 1.5px solid var(--line);
+  border-radius: 999px;
+  padding: 0.4rem 0.9rem;
+  min-height: 2.5rem;
+}
+
+.chip:hover:not(:disabled) {
+  border-color: var(--pine);
+}
+
+/* Play-by-play tool log */
+.log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-left: 4px solid var(--wood);
+}
+
+.call {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.1rem 1rem;
+  padding: 0.55rem 0 0.55rem 0.9rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.call .name {
+  font-family: var(--head);
+  font-stretch: condensed;
+  font-weight: 700;
+  font-size: 1.05rem;
+}
+
+.call .state {
+  grid-column: 2;
+  grid-row: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  font-size: 0.9rem;
+  text-align: right;
+}
+
+.call .args {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+.call.running .state {
+  color: var(--wood);
+}
+
+.call.failed .state {
+  color: var(--fail);
+  font-weight: 600;
+}
+
+.wait {
+  color: var(--muted);
+  margin-top: 2rem;
+}
+
+.answer p,
+.answer ul,
+.answer ol {
+  margin: 0 0 0.85rem;
+}
+
+.answer ul,
+.answer ol {
+  padding-left: 1.3rem;
+}
+
+.error {
+  margin-top: 1.5rem;
+  padding: 0.75rem 0.9rem;
+  border-left: 4px solid var(--fail);
+  background: var(--field);
+}
+
+/* Footer */
+.foot {
+  padding-top: 1.5rem;
+  padding-bottom: 2.5rem;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.foot p {
+  margin: 0 0 0.4rem;
+}
+
+@media (max-width: 30rem) {
+  main.wrap {
+    padding-top: 2rem;
+  }
+  .row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

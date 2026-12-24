@@ -1,1 +1,1 @@
-export default ["packages/*", "evals"];
+export default ["packages/*", "evals", "apps/*"];
