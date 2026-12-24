@@ -12,6 +12,7 @@
     "vitest": "^5.1.2"
   },
   "scripts": {
-    "eval": "pnpm --filter evals run eval --"
+    "eval": "pnpm --filter evals run eval --",
+    "check-readme": "pnpm --filter evals exec tsx scripts/check-readme.ts"
   }
 }

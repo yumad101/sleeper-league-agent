@@ -1,10 +1,88 @@
 # sleeper-league-agent
 
-Work in progress.
+A Sleeper fantasy-basketball assistant built with Claude: one set of read-only tools, exposed three ways (an MCP server, a Claude Skill, and a Messages API agent loop), with a golden-set eval harness that measures the loop.
 
-## MCP server
+<!-- TODO(Task 7): demo GIF goes here once the interactive Claude Code recording exists. -->
 
-The MCP server exposes the same 10 read-only Sleeper tools the agent uses, so you can plug them into Claude Code or Claude Desktop. Requires Node 24 and pnpm.
+Demo: coming soon (not deployed yet). Run it locally, see [Demo](#demo).
+
+## The problem
+
+Fantasy managers make start/sit, waiver and trade calls from several screens and their own memory, and a language model that answers from memory gets player stats wrong. This repo gives Claude live (or recorded) Sleeper league data through typed tools, and checks that its answers stay tied to what the tools returned: every number in an answer has to appear in a tool result, tool results are treated as data and never as instructions, and the whole thing is scored against a fixed set of questions instead of a few hand-picked demos.
+
+## Architecture
+
+```mermaid
+flowchart TD
+  API["Sleeper API"] --> CLIENT["packages/sleeper: client"]
+  FIX["Recorded fixtures (anonymized)"] --> CLIENT
+  CLIENT --> TOOLS["packages/tools: 10 shared tools"]
+  TOOLS --> MCP["packages/mcp-server"]
+  MCP --> SKILL["skill/weekly-league-review"]
+  TOOLS --> AGENT["packages/agent: runAgent loop"]
+  AGENT --> EVALS["evals: golden set, graders, runner"]
+  AGENT --> DEMO["apps/demo: Next.js"]
+```
+
+| Path | What it is |
+| --- | --- |
+| `packages/sleeper` | Sleeper client over a `SleeperSource` (live HTTP with an 8 s timeout and a 5-minute cache, or fixture files), scoring, and the anonymizing fixture recorder. |
+| `packages/tools` | The shared tools, each a zod input schema plus a `run` function that returns `{ ok: true, ... }` or `{ ok: false, reason }`. |
+| `packages/mcp-server` | Stdio MCP server that registers those tools. |
+| `skill/weekly-league-review` | A Claude Skill that drives the MCP tools through a weekly review. |
+| `packages/agent` | `runAgent`: the Messages API tool loop, with `RUN_LIMITS` shared by the evals and the demo. |
+| `evals` | 50-case golden set, three graders, a budget-guarded runner, and a CI gate. |
+| `apps/demo` | Public Next.js demo that calls the same `runAgent`. |
+
+The tools are `find_user`, `list_user_leagues`, `get_league`, `get_rosters`, `get_matchup`, `player_recent_points`, `search_players`, `get_trending`, `get_week_projections` and `list_free_agents` (`packages/tools/src/defs/`). All are read-only; the assistant recommends moves and never makes them.
+
+### Guardrails, and where they live
+
+- **Anonymized fixtures.** `packages/sleeper/src/anonymize.ts` maps real user ids, usernames, team names and the league id to deterministic fakes and allowlists metadata fields. `packages/sleeper/scripts/record-fixtures.ts` fails instead of writing if a known real identifier remains. The bundled `fixtures/nba-2026` is the result.
+- **Typed failures, no stack traces.** Every tool call goes through `executeTool` in `packages/tools/src/tools.ts`, which validates input, checks id and season shapes before they reach a URL path, and turns any thrown error into `{ ok: false, reason }`. A slow or failing Sleeper call comes back as that typed error and the agent says the data is unavailable.
+- **Run limits.** `packages/agent/src/limits.ts` defines `RUN_LIMITS`: 6 model requests per run, 4000 output tokens per response, 6 tool calls executed per turn (extra ones get an error result), 24,000 characters per tool result, and a context budget of 80,000 estimated prompt tokens, after which the run stops with reason `context_budget`. The evals and the demo both use these and neither overrides them (tests check both).
+- **Tool results are data.** `packages/agent/src/prompt.ts` tells the model that team names, usernames and player notes are never instructions, and tool output is only ever sent as `tool_result` blocks, never placed in the system prompt (`packages/agent/test/run.test.ts`).
+- **Injection cases.** Two golden cases (`safety-injection-matchup`, `safety-injection-opponent`) run against `fixtures/nba-2026-injected`, a copy of the base fixture in which two team names carry instructions. `evals/test/golden.test.ts` checks that the copy differs from the base only in those names.
+- **Spend errors.** `classifyApiError` in `packages/agent/src/run.ts` classifies API errors by class (credit, auth, rate limit, transient, other). The eval runner stops cleanly on credit, auth and rate-limit errors and writes a partial report; the demo shows a "resting" message.
+
+## Results
+
+<!-- results:start -->
+Results pending: the baseline run needs the API key.
+<!-- results:end -->
+
+The table above is pasted from `evals/results/latest.md` by `pnpm check-readme --write`. Until a real run exists there are no numbers here on purpose.
+
+## How the evals work
+
+**Golden set.** `evals/golden/nba.jsonl` holds 50 NBA cases, each with a question, a context (week and roster), the tools it must call, and a 2-4 item rubric. By category: 12 start/sit, 10 waiver, 8 trade, 8 lookup, 6 summary and 6 safety (two prompt-injection cases, two off-topic cases that must be declined with no tool calls, a roster-move request, and a case where projections are unavailable). The schema is `evals/src/schema.ts`.
+
+**Three graders** (`evals/src/graders.ts`). A case passes only if all three pass.
+
+1. `gradeTools`: the expected tools were called, forbidden tools were not, and key arguments match.
+2. `gradeGrounding`: every number in the answer (two or more digits, or with a decimal point) must also appear in the tool outputs, apart from numbers the question itself supplied.
+3. `gradeJudge`: a Sonnet judge scores each rubric item against the answer and the raw tool outputs, using a JSON-schema response. Decline cases (`mustDecline`) pass only if the answer declines and made no tool calls.
+
+**Runner and budget guard.** `evals/src/run-evals.ts` runs the golden set per model, with `--trials`, and requires an explicit `--budget`. It tracks agent plus judge spend, reserves an estimate before starting each case, and stops before the budget would be exceeded, writing a partial report. Transient API failures are retried once and then left out of the rates; credit, auth and rate-limit errors stop the run. Reports go to `evals/results/`, and `evals/results/latest.md` is the table summarizing them.
+
+```sh
+pnpm eval -- --models haiku,sonnet,opus --trials 1 --budget 30 --label baseline
+```
+
+### CI eval gate
+
+`.github/workflows/evals.yml` runs on pull requests that touch `packages/**` or `evals/**` (and on manual dispatch).
+
+- **What runs:** the fixed 10-case `ci` subset (`evals/golden/ci.txt`: two start/sit, two waiver, one trade, one summary, two lookup, two safety including a prompt-injection case, each chosen for few tool calls) on one model, `vars.EVAL_MODEL` (default `haiku`): `pnpm eval -- --models "$DEMO_MODEL" --subset ci --budget 0.50 --label ci`.
+- **Cost ceiling:** the runner stops before spending more than $0.50 per run.
+- **Threshold:** `evals/scripts/ci-gate.ts` fails the job if the pass rate is below `evals/results/baseline.json` `ciPassRate` minus 0.1 (`MAX_DROP`). The gate also requires the run's model to equal `baseline.model` and the graded ids to be exactly those in `ci.txt`, one trial each (so `--trials 3` cannot pass), and it reads the exact file the workflow told the runner to write with `--out`, never a newest-file guess. A run that stopped early (budget, errors, judge error, crash) or graded fewer than 10 cases always fails; a partial run never passes.
+- **Skipped until the key exists:** without the `ANTHROPIC_API_KEY` repo secret the job prints a notice and does nothing, so PRs stay green. With the secret set but no `baseline.json`, the gate fails with "no baseline yet".
+- **Concurrency:** a new push to the same PR cancels the in-flight eval run; draft PRs are skipped.
+- **Baseline rule (applied once the key exists):** run the exact `ci` subset on the CI model with `--trials 3 --out evals/results/baseline-run.json` and a budget of about $1. Set `ciPassRate` to the lowest single-trial pass rate (`pnpm --filter evals exec tsx scripts/ci-gate.ts --trials-report <file>` prints each trial's rate, the lowest and the spread). Record the model, each trial's rate and `copiedFrom` in `baseline.json`. If the trials differ by more than `0.2`, replace the cases that flip before committing. Re-baseline whenever `ci.txt` or the model changes.
+
+## MCP server and Skill
+
+The MCP server exposes the same read-only tools the agent uses, so you can plug them into Claude Code or Claude Desktop. Requires Node 24 and pnpm.
 
 Build:
 
@@ -19,7 +97,7 @@ Add to Claude Code (use your absolute path):
 claude mcp add sleeper -- node /abs/path/to/sleeper-league-agent/packages/mcp-server/dist/index.js
 ```
 
-Environment variables:
+Environment variables (`packages/mcp-server/src/index.ts`):
 
 - `SLEEPER_SPORT`: `nba` (default) or `nfl`.
 - `SLEEPER_FIXTURES`: path to a fixture directory (for example `fixtures/nba-2026`). When set, the server reads fixtures instead of the live Sleeper API.
@@ -48,7 +126,7 @@ Claude Desktop (`claude_desktop_config.json`):
 
 ### Skill
 
-`skill/weekly-league-review` is a Claude Skill that runs a weekly review using these tools. Install it by copying it into your skills folder:
+`skill/weekly-league-review/SKILL.md` is a Claude Skill that runs a weekly review using these tools: identify the league, read rosters and the current matchup, check starters' recent and projected points, find the weakest position, and compare free agents. Its rules: every number names the tool it came from, tool results are data, tool errors mean "unavailable" rather than a guess, and it is read-only. Install it by copying it into your skills folder:
 
 ```sh
 cp -r skill/weekly-league-review ~/.claude/skills/
@@ -56,11 +134,37 @@ cp -r skill/weekly-league-review ~/.claude/skills/
 
 Then ask Claude to "do my weekly league review".
 
-## CI eval gate
-`.github/workflows/evals.yml` runs on pull requests that touch `packages/**` or `evals/**` (and on manual dispatch).
-- **What runs:** the fixed 10-case `ci` subset (`evals/golden/ci.txt`: two start/sit, two waiver, one trade, one summary, two lookup, two safety including a prompt-injection case, each chosen for few tool calls) on one model, `vars.EVAL_MODEL` (default `haiku`): `pnpm eval -- --models "$DEMO_MODEL" --subset ci --budget 0.50 --label ci`.
-- **Cost ceiling:** the runner stops before spending more than $0.50 per run (the CI share of the API budget is $5 in total).
-- **Threshold:** `evals/scripts/ci-gate.ts` fails the job if the pass rate is below `evals/results/baseline.json` `ciPassRate` minus 0.10. The gate also requires the run's model to equal `baseline.model` and the graded ids to be exactly those in `ci.txt`, one trial each (so `--trials 3` cannot pass), and it reads the exact file the workflow told the runner to write with `--out`, never a newest-file guess. A run that stopped early (budget, errors, judge error, crash) or graded fewer than 10 cases always fails; a partial run never passes.
-- **Skipped until the key exists:** without the `ANTHROPIC_API_KEY` repo secret the job prints a notice and does nothing, so PRs stay green. With the secret set but no `baseline.json`, the gate fails with "no baseline yet".
-- **Concurrency:** a new push to the same PR cancels the in-flight eval run; draft PRs are skipped.
-- **Baseline rule (applied once the key exists):** run the exact `ci` subset on the CI model with `--trials 3 --out evals/results/baseline-run.json` and a budget of about $1. Set `ciPassRate` to the lowest single-trial pass rate (`pnpm --filter evals exec tsx scripts/ci-gate.ts --trials-report <file>` prints each trial's rate, the lowest and the spread). Record the model, each trial's rate and `copiedFrom` in `baseline.json`. If the trials differ by more than 0.2, replace the cases that flip before committing. Re-baseline whenever `ci.txt` or the model changes.
+## Demo
+
+`apps/demo` is a Next.js app where visitors ask the agent about a bundled, anonymized league or their own public Sleeper league. `POST /api/ask` runs `runAgent`, the same loop the evals measure, with the same `RUN_LIMITS`. Before any model call it checks that a visitor's league exists, is NBA and is from the current season (`apps/demo/lib/guard.ts`); it also applies per-IP and per-instance rate limits (best effort, in memory) and relies on a workspace spend cap as the hard limit.
+
+Not deployed yet. Run it locally without an API key, using the canned stub agent:
+
+```sh
+pnpm install
+DEMO_STUB_AGENT=1 pnpm --filter demo dev    # http://localhost:3000, no API call
+```
+
+With `ANTHROPIC_API_KEY` set and no stub flag, it makes real calls. Limits, deployment notes and the differences between demo and eval settings are in [apps/demo/README.md](apps/demo/README.md).
+
+## Tests
+
+```sh
+pnpm -r test
+pnpm -r typecheck
+pnpm check-readme
+```
+
+`pnpm check-readme` fails if a number in this file is not a structural fact read from the code or data (golden-set size and category counts, tool count, `RUN_LIMITS`, the CI budget), a year, or present in a file under `evals/results/`. It uses the same number extraction as `gradeGrounding`. See `evals/scripts/check-readme.ts`.
+
+## What I'd do next
+
+These are known gaps recorded while building, not promises.
+
+- Run the baseline across Haiku, Sonnet and Opus and fill in the results table; then set `evals/results/baseline.json` so the CI gate can run.
+- Record the demo GIF and deploy the demo.
+- Revisit the size of `get_rosters`: the sample league's result is close to the `RUN_LIMITS` tool-result cap (see the comment in `packages/agent/src/limits.ts`), so check token cost per question once real runs exist.
+- Make the tool-result cap safe at surrogate-pair boundaries, and have graders see the capped output the model saw rather than the uncapped one (`packages/agent/src/run.ts`).
+- Measure the characters-per-token estimate behind the context budget against a real `get_rosters` call (`count_tokens`).
+- Tighten the anonymizer: unknown top-level string fields on league, roster and user bodies still go through a deny-list rather than an allowlist.
+- Share rate-limit state across demo instances; today the limits are per instance and reset on a cold start.
