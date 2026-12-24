@@ -32,6 +32,8 @@ export interface GateOutcome {
 
 export const CI_CASES = 10;
 export const MAX_DROP = 0.1;
+/** Baseline rule: trials of the ci subset that differ by more than this mean flipping cases that must be replaced. */
+export const MAX_TRIAL_SPREAD = 0.2;
 const pct = (x: number): string => `${(x * 100).toFixed(1)}%`;
 const fail = (message: string): GateOutcome => ({ ok: false, message: `FAIL: ${message}` });
 
@@ -108,7 +110,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   if (ti >= 0 && args[ti + 1] !== undefined) {
     const r = JSON.parse(readFileSync(args[ti + 1]!, "utf8")) as GateResult;
     const rates = perTrialPassRates(r);
-    console.log(`per-trial pass rates: ${rates.map((x) => pct(x)).join(", ")}; lowest ${pct(Math.min(...rates))}; spread ${pct(Math.max(...rates) - Math.min(...rates))}`);
+    console.log(`per-trial pass rates: ${rates.map((x) => pct(x)).join(", ")}; lowest ${pct(Math.min(...rates))}; spread ${pct(Math.max(...rates) - Math.min(...rates))}${Math.max(...rates) - Math.min(...rates) > MAX_TRIAL_SPREAD ? " (over the limit: replace the cases that flip)" : ""}`);
   } else {
     const out = runGate(args[0], baselinePath, readCiIds(idsPath));
     console.log(out.message);

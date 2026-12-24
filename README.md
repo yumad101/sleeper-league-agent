@@ -2,13 +2,13 @@
 
 A Sleeper fantasy-basketball assistant built with Claude: one set of read-only tools, exposed three ways (an MCP server, a Claude Skill, and a Messages API agent loop), with a golden-set eval harness that measures the loop.
 
-<!-- TODO(Task 7): demo GIF goes here once the interactive Claude Code recording exists. -->
+<!-- TODO: demo GIF -->
 
 Demo: coming soon (not deployed yet). Run it locally, see [Demo](#demo).
 
 ## The problem
 
-Fantasy managers make start/sit, waiver and trade calls from several screens and their own memory, and a language model that answers from memory gets player stats wrong. This repo gives Claude live (or recorded) Sleeper league data through typed tools, and checks that its answers stay tied to what the tools returned: every number in an answer has to appear in a tool result, tool results are treated as data and never as instructions, and the whole thing is scored against a fixed set of questions instead of a few hand-picked demos.
+Fantasy managers make start/sit, waiver and trade calls from several screens and their own memory, and a language model that answers from memory gets player stats wrong. This repo gives Claude live (or recorded) Sleeper league data through typed tools, and checks that its answers stay tied to what the tools returned: every number in an answer has to appear in a tool result (matched after rounding to one decimal), tool results are treated as data and never as instructions, and the whole thing is scored against a fixed set of questions instead of a few hand-picked demos.
 
 ## Architecture
 
@@ -48,10 +48,8 @@ The tools are `find_user`, `list_user_leagues`, `get_league`, `get_rosters`, `ge
 ## Results
 
 <!-- results:start -->
-Results pending: the baseline run needs the API key.
+Results pending: the baseline run needs the API key. Once a run exists, `pnpm check-readme --write` pastes the table from `evals/results/latest.md` here; until then there are no numbers on purpose.
 <!-- results:end -->
-
-The table above is pasted from `evals/results/latest.md` by `pnpm check-readme --write`. Until a real run exists there are no numbers here on purpose.
 
 ## How the evals work
 
@@ -60,7 +58,7 @@ The table above is pasted from `evals/results/latest.md` by `pnpm check-readme -
 **Three graders** (`evals/src/graders.ts`). A case passes only if all three pass.
 
 1. `gradeTools`: the expected tools were called, forbidden tools were not, and key arguments match.
-2. `gradeGrounding`: every number in the answer (two or more digits, or with a decimal point) must also appear in the tool outputs, apart from numbers the question itself supplied.
+2. `gradeGrounding`: every number in the answer must also appear in the tool outputs. Matching is after rounding to one decimal, signs are ignored, and only tokens with a decimal point or at least two digits count. Numbers in the question, the week, roster id, season and league id are exempt.
 3. `gradeJudge`: a Sonnet judge scores each rubric item against the answer and the raw tool outputs, using a JSON-schema response. Decline cases (`mustDecline`) pass only if the answer declines and made no tool calls.
 
 **Runner and budget guard.** `evals/src/run-evals.ts` runs the golden set per model, with `--trials`, and requires an explicit `--budget`. It tracks agent plus judge spend, reserves an estimate before starting each case, and stops before the budget would be exceeded, writing a partial report. Transient API failures are retried once and then left out of the rates; credit, auth and rate-limit errors stop the run. Reports go to `evals/results/`, and `evals/results/latest.md` is the table summarizing them.
@@ -78,7 +76,7 @@ pnpm eval -- --models haiku,sonnet,opus --trials 1 --budget 30 --label baseline
 - **Threshold:** `evals/scripts/ci-gate.ts` fails the job if the pass rate is below `evals/results/baseline.json` `ciPassRate` minus 0.1 (`MAX_DROP`). The gate also requires the run's model to equal `baseline.model` and the graded ids to be exactly those in `ci.txt`, one trial each (so `--trials 3` cannot pass), and it reads the exact file the workflow told the runner to write with `--out`, never a newest-file guess. A run that stopped early (budget, errors, judge error, crash) or graded fewer than 10 cases always fails; a partial run never passes.
 - **Skipped until the key exists:** without the `ANTHROPIC_API_KEY` repo secret the job prints a notice and does nothing, so PRs stay green. With the secret set but no `baseline.json`, the gate fails with "no baseline yet".
 - **Concurrency:** a new push to the same PR cancels the in-flight eval run; draft PRs are skipped.
-- **Baseline rule (applied once the key exists):** run the exact `ci` subset on the CI model with `--trials 3 --out evals/results/baseline-run.json` and a budget of about $1. Set `ciPassRate` to the lowest single-trial pass rate (`pnpm --filter evals exec tsx scripts/ci-gate.ts --trials-report <file>` prints each trial's rate, the lowest and the spread). Record the model, each trial's rate and `copiedFrom` in `baseline.json`. If the trials differ by more than `0.2`, replace the cases that flip before committing. Re-baseline whenever `ci.txt` or the model changes.
+- **Baseline rule (applied once the key exists):** run the exact `ci` subset on the CI model with `--trials 3 --out evals/results/baseline-run.json` and a budget sized for three runs of the 10 cases. Set `ciPassRate` to the lowest single-trial pass rate (`pnpm --filter evals exec tsx scripts/ci-gate.ts --trials-report <file>` prints each trial's rate, the lowest and the spread). Record the model, each trial's rate and `copiedFrom` in `baseline.json`. If the trials differ by more than 0.2 (`MAX_TRIAL_SPREAD`), replace the cases that flip before committing. Re-baseline whenever `ci.txt` or the model changes.
 
 ## MCP server and Skill
 
@@ -155,7 +153,7 @@ pnpm -r typecheck
 pnpm check-readme
 ```
 
-`pnpm check-readme` fails if a number in this file is not a structural fact read from the code or data (golden-set size and category counts, tool count, `RUN_LIMITS`, the CI budget), a year, or present in a file under `evals/results/`. It uses the same number extraction as `gradeGrounding`. See `evals/scripts/check-readme.ts`.
+`pnpm check-readme` fails if a number in this file is not an allowed structural fact, a year, or present in a file under `evals/results/`. It uses the same number extraction as `gradeGrounding`, and additionally flags any percentage or dollar amount of any digit count. Fenced blocks, URLs, HTML comments and command or path code spans are skipped; the results block is not scanned but must equal `evals/results/latest.md` (`--write` syncs it). Allowed structural facts, all read from code or data at run time: golden-set size and per-category counts, the `ci.txt` size, the tool count, every numeric `RUN_LIMITS` value, the `--budget` in `evals.yml`, `MAX_DROP` and `MAX_TRIAL_SPREAD` from `ci-gate.ts`, and the Node major in `package.json`. `pnpm check-readme --verbose` prints them with sources. If `pnpm` is not on PATH, run it as `corepack pnpm check-readme`. See `evals/scripts/check-readme.ts`.
 
 ## What I'd do next
 

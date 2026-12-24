@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -58,12 +59,6 @@ describe("check-readme", () => {
     expect(check("About 12.5 dollars.\n", [], null).ok).toBe(false);
   });
 
-  it("scans the results block like the rest of the README", () => {
-    const readme = "a\n<!-- results:start -->\n| 99.9% |\n<!-- results:end -->\nb\n";
-    expect(check(readme).offenders.map((o) => o.raw)).toEqual(["99.9"]);
-    expect(check(readme, [], resultsDir({ "latest.md": "99.9%" })).ok).toBe(true);
-  });
-
   describe("structural facts", () => {
     const tmpRepo = (cases: number, budget = "0.50"): string => {
       const root = mkdtempSync(join(tmpdir(), "readme-repo-"));
@@ -109,5 +104,45 @@ describe("check-readme", () => {
     it("throws when the markers are missing", () => {
       expect(() => syncResults("no markers", "x")).toThrow(/results:start/);
     });
+  });
+});
+
+describe("check-readme bypasses", () => {
+  it("flags percents and dollars in code spans and prose, any digit count", () => {
+    expect(check("Pass rate is `92%`.\n").ok).toBe(false);
+    expect(check("It costs $1.37 per task.\n").offenders.map((o) => o.raw)).toEqual(["1.37"]);
+    expect(check("About 9% fail.\n").offenders.map((o) => o.raw)).toEqual(["9"]);
+    expect(check("About 9 %.\n").ok).toBe(false);
+  });
+  it("flags a non-command code span number, not a command span", () => {
+    expect(check("Rate `0.92` here.\n").ok).toBe(false);
+    expect(check("Run `pnpm eval -- --budget 0.50` or `--trials 3.5` or `evals/x-12.json`.\n").ok).toBe(true);
+  });
+  it("ignores percents in HTML comments and fences, and allows ones in facts", () => {
+    expect(check("a <!-- 92% $4.20 --> b\n```\n92%\n```\n").ok).toBe(true);
+    expect(check("Cap $0.50.\n", facts(0.5)).ok).toBe(true);
+  });
+  it("does not scan the results block", () => {
+    expect(check("<!-- results:start -->\n| 92% |\n<!-- results:end -->\n").ok).toBe(true);
+  });
+});
+
+describe("check-readme --write end to end", () => {
+  it("fills the block from latest.md, then a second run changes nothing", () => {
+    const root = mkdtempSync(join(tmpdir(), "readme-e2e-"));
+    mkdirSync(join(root, "evals/results"), { recursive: true });
+    mkdirSync(join(root, ".github/workflows"), { recursive: true });
+    mkdirSync(join(root, "evals/golden"), { recursive: true });
+    for (const f of ["package.json", "evals/golden/nba.jsonl", "evals/golden/ci.txt", ".github/workflows/evals.yml"]) writeFileSync(join(root, f), readFileSync(join(REPO, f)));
+    writeFileSync(join(root, "README.md"), "# T\n<!-- results:start -->\npending\n<!-- results:end -->\nEnd.\n");
+    writeFileSync(join(root, "evals/results/latest.md"), "# Eval results\n\n| Model | Pass |\n| --- | --- |\n| haiku | 76.0% |\n");
+    const run = () => spawnSync(join(REPO, "evals/node_modules/.bin/tsx"), [join(REPO, "evals/scripts/check-readme.ts"), "--write", "--root", root], { encoding: "utf8" });
+    const r1 = run();
+    expect(r1.status, r1.stderr).toBe(0);
+    const after = readFileSync(join(root, "README.md"), "utf8");
+    expect(after).toBe("# T\n<!-- results:start -->\n| Model | Pass |\n| --- | --- |\n| haiku | 76.0% |\n<!-- results:end -->\nEnd.\n");
+    const r2 = run();
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(readFileSync(join(root, "README.md"), "utf8")).toBe(after);
   });
 });
