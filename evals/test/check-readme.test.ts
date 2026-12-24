@@ -36,7 +36,7 @@ describe("check-readme", () => {
 
   it("ignores URLs, code spans, fenced blocks, HTML comments and years 2000-2099", () => {
     const readme = [
-      "See https://example.com/x/9999 and `limit 4321` in 2026.",
+      "See https://example.com/x/9999 and `--limit 4321` in 2026.",
       "```sh",
       "pnpm eval --budget 30.5",
       "```",
